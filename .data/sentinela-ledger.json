@@ -1,0 +1,60 @@
+{
+  "planConfigs": {
+    "free": {
+      "id": "free",
+      "name": "Plano Gratuito",
+      "priceBrl": 0,
+      "dailyQuestionLimit": 10,
+      "weeklySimuladoLimit": 1,
+      "aiDailyLimit": 3,
+      "features": [
+        "10 questões por dia",
+        "Acesso a 4 matérias fundamentais",
+        "1 simulado por semana",
+        "Estatísticas básicas de desempenho",
+        "Histórico dos últimos 7 dias"
+      ]
+    },
+    "pro": {
+      "id": "pro",
+      "name": "Plano PRO",
+      "priceBrl": 19.9,
+      "dailyQuestionLimit": -1,
+      "weeklySimuladoLimit": -1,
+      "aiDailyLimit": 25,
+      "features": [
+        "Questões ilimitadas",
+        "Simulados ilimitados (10 a 100 questões)",
+        "Todas as 12 matérias policiais",
+        "Gabaritos comentados completos",
+        "Caderno de erros automático",
+        "Questões favoritas e ranking semanal",
+        "Cronograma de estudos personalizado",
+        "Experiência 100% sem anúncios"
+      ]
+    },
+    "premium": {
+      "id": "premium",
+      "name": "Plano PREMIUM",
+      "priceBrl": 29.9,
+      "dailyQuestionLimit": -1,
+      "weeklySimuladoLimit": -1,
+      "aiDailyLimit": 100,
+      "features": [
+        "Tudo do Plano PRO liberado",
+        "Plano de estudos inteligente com IA",
+        "Revisões programadas por algoritmo",
+        "Simulados personalizados por banca/matéria",
+        "Análise de desempenho avançada",
+        "Identificação automática de pontos fracos",
+        "Geração de exercícios inéditos com IA",
+        "Maior cota diária do Assistente Sentinela"
+      ]
+    }
+  },
+  "subscriptions": {},
+  "payments": [],
+  "webhookEvents": {},
+  "aiUsage": {},
+  "extraAdmins": []
+}

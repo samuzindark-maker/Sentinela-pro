@@ -1,0 +1,25 @@
+services:
+  - type: web
+    name: sentinela-pro
+    runtime: node
+    plan: free
+    buildCommand: npm install && npm run build
+    startCommand: node server.ts
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: NODE_VERSION
+        value: "22.22.0"
+      - key: ADMIN_EMAIL
+        value: raizabarbosa05@gmail.com
+      - key: VITE_ADMIN_EMAIL
+        value: raizabarbosa05@gmail.com
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: APP_URL
+        sync: false
+      - key: MERCADOPAGO_ACCESS_TOKEN
+        sync: false
+      - key: MERCADOPAGO_WEBHOOK_SECRET
+        sync: false

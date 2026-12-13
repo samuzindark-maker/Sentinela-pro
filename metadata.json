@@ -1,0 +1,6 @@
+{
+  "name": "SENTINELA PRO",
+  "description": "Plataforma tática e PWA para preparação de candidatos a concursos policiais no Brasil — questões, simulados, caderno de erros, cronograma e tutoria com IA.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

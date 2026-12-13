@@ -1,0 +1,635 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  CheckCircle2,
+  Clock,
+  Flag,
+  History,
+  Lock,
+  Play,
+  RotateCcw,
+  XCircle,
+} from 'lucide-react';
+import {
+  createSimuladoInFirestore,
+  finalizeSimuladoInFirestore,
+  recordQuestionAttempt,
+} from '../services/firestoreService';
+import type {
+  PlanConfig,
+  PlanId,
+  Question,
+  SimuladoRecord,
+  Subject,
+  UserProfile,
+} from '../types/domain';
+import { useToast } from './ToastContext';
+
+interface SimuladosViewProps {
+  profile: UserProfile;
+  effectivePlanId: PlanId;
+  planConfig: PlanConfig;
+  subjects: Subject[];
+  questions: Question[];
+  simulados: SimuladoRecord[];
+  onProfileUpdated: (updated: UserProfile) => void;
+  onSimuladosChanged: () => void;
+  onGoToPlans: () => void;
+}
+
+const LETTERS = ['A', 'B', 'C', 'D', 'E'];
+
+function formatTimer(totalSec: number): string {
+  const safe = Math.max(0, totalSec);
+  const h = Math.floor(safe / 3600);
+  const m = Math.floor((safe % 3600) / 60);
+  const s = safe % 60;
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+export const SimuladosView: React.FC<SimuladosViewProps> = ({
+  profile,
+  effectivePlanId,
+  planConfig,
+  subjects,
+  questions,
+  simulados,
+  onProfileUpdated,
+  onSimuladosChanged,
+  onGoToPlans,
+}) => {
+  const [selectedMode, setSelectedMode] = useState<'10' | '20' | '50' | '100' | 'custom'>('10');
+  const [customSubjectIds, setCustomSubjectIds] = useState<string[]>([]);
+  const [activeSimulado, setActiveSimulado] = useState<SimuladoRecord | null>(null);
+  const [simQuestions, setSimQuestions] = useState<Question[]>([]);
+  const [currentIdx, setCurrentIdx] = useState(0);
+  const [answers, setAnswers] = useState<Record<string, number>>({});
+  const [markedReview, setMarkedReview] = useState<string[]>([]);
+  const [elapsedSec, setElapsedSec] = useState(0);
+  const [submitting, setSubmitting] = useState(false);
+  const [reviewRecord, setReviewRecord] = useState<SimuladoRecord | null>(null);
+  const { showToast } = useToast();
+
+  const autoSubmittedRef = useRef(false);
+
+  const weeklyLimit = planConfig.weeklySimuladoLimit;
+  const simuladosLast7Days = useMemo(() => {
+    const cutoff = Date.now() - 7 * 24 * 60 * 60 * 1000;
+    return simulados.filter((sim) => {
+      const ts = sim.startedAt as { seconds?: number } | string | undefined;
+      if (!ts) return true;
+      if (typeof ts === 'string') return new Date(ts).getTime() >= cutoff;
+      if (typeof ts === 'object' && ts.seconds) return ts.seconds * 1000 >= cutoff;
+      return true;
+    }).length;
+  }, [simulados]);
+
+  const weeklyQuotaReached =
+    weeklyLimit >= 0 && simuladosLast7Days >= weeklyLimit && profile.role !== 'admin';
+
+  // Timer + automatic finalization when countdown reaches 0
+  useEffect(() => {
+    if (!activeSimulado || activeSimulado.status === 'completed') return;
+    const interval = setInterval(() => {
+      setElapsedSec((prev) => {
+        const next = prev + 1;
+        if (next >= activeSimulado.timeLimitSec && !autoSubmittedRef.current) {
+          autoSubmittedRef.current = true;
+          void handleFinishSimulado(next, true);
+        }
+        return next;
+      });
+    }, 1000);
+    return () => clearInterval(interval);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeSimulado]);
+
+  const handleStartSimulado = async () => {
+    if (weeklyQuotaReached) {
+      showToast('Limite semanal de 1 simulado do Plano Gratuito atingido.', 'error');
+      onGoToPlans();
+      return;
+    }
+
+    if (selectedMode === 'custom' && effectivePlanId !== 'premium' && profile.role !== 'admin') {
+      showToast('Simulados personalizados por disciplina são exclusivos do Plano PREMIUM.', 'info');
+      onGoToPlans();
+      return;
+    }
+
+    let pool = questions;
+    if (effectivePlanId === 'free') {
+      const freeSubs = new Set(subjects.filter((s) => s.freeTierAllowed).map((s) => s.id));
+      pool = questions.filter((q) => freeSubs.has(q.subjectId));
+    } else if (selectedMode === 'custom' && customSubjectIds.length > 0) {
+      const chosen = new Set(customSubjectIds);
+      pool = questions.filter((q) => chosen.has(q.subjectId));
+    }
+
+    if (pool.length === 0) {
+      showToast('Sem questões disponíveis para os critérios selecionados.', 'error');
+      return;
+    }
+
+    const desiredCount = selectedMode === 'custom' ? Math.min(30, pool.length) : Number(selectedMode);
+    // Shuffle and expand up to desiredCount if catalog has fewer than 100 questions
+    const shuffled = [...pool].sort(() => Math.random() - 0.5);
+    const chosenQuestions: Question[] = [];
+    while (chosenQuestions.length < desiredCount) {
+      for (const item of shuffled) {
+        chosenQuestions.push(item);
+        if (chosenQuestions.length >= desiredCount) break;
+      }
+    }
+
+    const timeLimitSec = Math.max(600, desiredCount * 150); // 2.5 min per question
+    const simId = `sim_${Date.now()}`;
+    const title =
+      selectedMode === 'custom'
+        ? `Simulado Personalizado (${desiredCount}q)`
+        : `Simulado Tático ${desiredCount} Questões`;
+
+    const newSim: Omit<SimuladoRecord, 'startedAt'> = {
+      id: simId,
+      uid: profile.uid,
+      title,
+      mode: selectedMode,
+      subjectIds: customSubjectIds.length > 0 ? customSubjectIds : undefined,
+      totalQuestions: chosenQuestions.length,
+      correctCount: 0,
+      scorePercent: 0,
+      durationSec: 0,
+      timeLimitSec,
+      status: 'in_progress',
+      questionIds: chosenQuestions.map((q) => q.id),
+      answers: {},
+      markedReview: [],
+    };
+
+    try {
+      await createSimuladoInFirestore(newSim);
+      autoSubmittedRef.current = false;
+      setSimQuestions(chosenQuestions);
+      setActiveSimulado(newSim as SimuladoRecord);
+      setCurrentIdx(0);
+      setAnswers({});
+      setMarkedReview([]);
+      setElapsedSec(0);
+      setReviewRecord(null);
+      showToast('Simulado iniciado. Cronômetro em andamento.', 'info');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Erro ao iniciar simulado.', 'error');
+    }
+  };
+
+  const handleFinishSimulado = async (finalDuration = elapsedSec, isAuto = false) => {
+    if (!activeSimulado || submitting) return;
+    setSubmitting(true);
+    try {
+      let correctCount = 0;
+      let latestProfile = profile;
+      const wrongOrAnswered: Array<{ q: Question; sel: number }> = [];
+
+      simQuestions.forEach((q, idx) => {
+        const key = String(idx);
+        const sel = answers[key];
+        if (typeof sel === 'number') {
+          if (sel === q.correctIndex) correctCount += 1;
+          wrongOrAnswered.push({ q, sel });
+        }
+      });
+
+      const scorePercent = Math.round((correctCount / simQuestions.length) * 100);
+      latestProfile = await finalizeSimuladoInFirestore({
+        profile: latestProfile,
+        simuladoId: activeSimulado.id,
+        answers,
+        markedReview,
+        durationSec: finalDuration,
+        correctCount,
+        scorePercent,
+        totalQuestions: simQuestions.length,
+      });
+
+      // Record wrong answers in errorBook (bounded to unique question IDs)
+      const recordedWrong = new Set<string>();
+      for (const item of wrongOrAnswered) {
+        if (item.sel !== item.q.correctIndex && !recordedWrong.has(item.q.id)) {
+          recordedWrong.add(item.q.id);
+          try {
+            const res = await recordQuestionAttempt({
+              profile: latestProfile,
+              question: item.q,
+              selectedIndex: item.sel,
+              timeSpentSec: 60,
+            });
+            latestProfile = res.updatedProfile;
+          } catch {
+            // Continue recording remaining items
+          }
+        }
+      }
+
+      onProfileUpdated(latestProfile);
+      onSimuladosChanged();
+
+      const completed: SimuladoRecord = {
+        ...activeSimulado,
+        answers,
+        markedReview,
+        durationSec: finalDuration,
+        correctCount,
+        scorePercent,
+        status: 'completed',
+      };
+      setActiveSimulado(null);
+      setReviewRecord(completed);
+      showToast(
+        isAuto
+          ? `Tempo esgotado! Simulado finalizado automaticamente: ${scorePercent}% de acerto.`
+          : `Simulado corrigido: ${correctCount}/${simQuestions.length} (${scorePercent}%).`,
+        'success',
+      );
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Erro ao finalizar simulado.', 'error');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const questionMap = useMemo(() => {
+    const map = new Map<string, Question>();
+    for (const q of questions) map.set(q.id, q);
+    return map;
+  }, [questions]);
+
+  // Active Simulado Runner UI
+  if (activeSimulado && simQuestions.length > 0) {
+    const currentQ = simQuestions[currentIdx];
+    const remainingSec = Math.max(0, activeSimulado.timeLimitSec - elapsedSec);
+    const key = String(currentIdx);
+    const isMarked = markedReview.includes(key);
+    const answeredCount = Object.keys(answers).length;
+
+    return (
+      <div className="space-y-5">
+        {/* Sticky Timer & Status Bar */}
+        <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-[#3D6B4B] bg-[#131C16] p-4">
+          <div>
+            <p className="text-xs font-medium text-zinc-400">{activeSimulado.title}</p>
+            <p className="font-mono text-sm font-semibold text-white tabular-nums">
+              Questão {currentIdx + 1} de {simQuestions.length} · Respondidas: {answeredCount}/{simQuestions.length}
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-4">
+            <div className="text-right">
+              <p className="text-[11px] text-zinc-400">Decorrido / Restante</p>
+              <p className="font-mono text-sm font-bold text-[#D4AF37] tabular-nums">
+                {formatTimer(elapsedSec)} / {formatTimer(remainingSec)}
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={submitting}
+              onClick={() => void handleFinishSimulado()}
+              className="min-h-[42px] rounded-lg bg-[#D4AF37] px-4 py-2 text-xs font-bold text-[#090A0B] hover:bg-[#E5C76B] disabled:opacity-60"
+            >
+              {submitting ? 'Corrigindo...' : 'Finalizar Simulado'}
+            </button>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
+          {/* Question Card */}
+          <div className="rounded-2xl border border-white/10 bg-[#16191D] p-5 sm:p-6 lg:col-span-8">
+            <div className="flex items-center justify-between gap-3 border-b border-white/10 pb-3">
+              <span className="text-xs text-zinc-400">
+                {currentQ.subjectName} · {currentQ.topic} · {currentQ.difficulty}
+              </span>
+              <button
+                type="button"
+                onClick={() =>
+                  setMarkedReview((prev) =>
+                    prev.includes(key) ? prev.filter((item) => item !== key) : [...prev, key],
+                  )
+                }
+                className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border px-3 py-1 text-xs font-medium transition-colors ${
+                  isMarked
+                    ? 'border-[#D4AF37] bg-[#1B3022] text-[#D4AF37]'
+                    : 'border-white/10 bg-[#090A0B] text-zinc-400 hover:text-white'
+                }`}
+              >
+                <Flag className="h-3.5 w-3.5" />
+                {isMarked ? 'Marcada p/ revisão' : 'Marcar p/ revisão'}
+              </button>
+            </div>
+
+            <p className="mt-4 text-[15px] leading-relaxed text-zinc-100">{currentQ.statement}</p>
+
+            <div className="mt-5 space-y-2.5">
+              {currentQ.options.map((opt, optIdx) => {
+                const selected = answers[key] === optIdx;
+                return (
+                  <button
+                    key={optIdx}
+                    type="button"
+                    onClick={() => setAnswers((prev) => ({ ...prev, [key]: optIdx }))}
+                    className={`flex min-h-[48px] w-full items-start gap-3 rounded-xl border p-3.5 text-left transition-colors ${
+                      selected
+                        ? 'border-[#D4AF37] bg-[#1B3022]/60'
+                        : 'border-white/10 bg-[#111316] hover:border-white/25'
+                    }`}
+                  >
+                    <span
+                      className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-md font-mono text-xs font-bold ${
+                        selected
+                          ? 'bg-[#D4AF37] text-[#090A0B]'
+                          : 'border border-white/15 bg-[#090A0B] text-zinc-300'
+                      }`}
+                    >
+                      {LETTERS[optIdx]}
+                    </span>
+                    <span className="pt-0.5 text-sm text-zinc-200">{opt}</span>
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="mt-6 flex items-center justify-between border-t border-white/10 pt-4">
+              <button
+                type="button"
+                disabled={currentIdx === 0}
+                onClick={() => setCurrentIdx((i) => Math.max(0, i - 1))}
+                className="min-h-[42px] rounded-lg border border-white/15 bg-[#090A0B] px-4 py-2 text-xs font-medium text-zinc-300 disabled:opacity-40"
+              >
+                Anterior
+              </button>
+              <button
+                type="button"
+                disabled={currentIdx >= simQuestions.length - 1}
+                onClick={() => setCurrentIdx((i) => Math.min(simQuestions.length - 1, i + 1))}
+                className="min-h-[42px] rounded-lg bg-[#2E5339] px-4 py-2 text-xs font-semibold text-white hover:bg-[#3D6B4B] disabled:opacity-40"
+              >
+                Próxima
+              </button>
+            </div>
+          </div>
+
+          {/* Navigator Grid */}
+          <div className="rounded-2xl border border-white/10 bg-[#16191D] p-5 lg:col-span-4">
+            <h3 className="font-display text-sm font-semibold text-white">Cartão-Resposta</h3>
+            <p className="mt-1 text-xs text-zinc-400">
+              Clique em um número para navegar entre as questões.
+            </p>
+            <div className="mt-4 grid grid-cols-5 gap-2">
+              {simQuestions.map((_, idx) => {
+                const k = String(idx);
+                const isAnswered = typeof answers[k] === 'number';
+                const isReview = markedReview.includes(k);
+                const isCurrent = idx === currentIdx;
+                return (
+                  <button
+                    key={k}
+                    type="button"
+                    onClick={() => setCurrentIdx(idx)}
+                    className={`min-h-[38px] rounded-lg border font-mono text-xs font-semibold tabular-nums transition-colors ${
+                      isCurrent
+                        ? 'border-white bg-white text-[#090A0B]'
+                        : isReview
+                          ? 'border-[#D4AF37] bg-[#292210] text-[#E5C76B]'
+                          : isAnswered
+                            ? 'border-[#3D6B4B] bg-[#1B3022] text-emerald-200'
+                            : 'border-white/10 bg-[#090A0B] text-zinc-400'
+                    }`}
+                  >
+                    {idx + 1}
+                  </button>
+                );
+              })}
+            </div>
+            <div className="mt-4 space-y-1.5 border-t border-white/10 pt-3 text-xs text-zinc-400">
+              <p>Verde: respondida · Dourado: marcada para revisão</p>
+              <p>Ao zerar a contagem regressiva, o simulado é corrigido automaticamente.</p>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-6">
+      <div>
+        <h1 className="font-display text-2xl font-bold text-white">Simulados Policiais</h1>
+        <p className="text-xs text-zinc-400">
+          Treine gestão de tempo com contagem regressiva, cartão-resposta e gabarito comentado imediato.
+        </p>
+      </div>
+
+      {/* Review Result Screen */}
+      {reviewRecord && (
+        <div className="rounded-2xl border border-[#3D6B4B] bg-[#131C16] p-6">
+          <div className="flex flex-col justify-between gap-4 border-b border-white/10 pb-5 sm:flex-row sm:items-center">
+            <div>
+              <p className="font-mono text-xs text-[#D4AF37]">RESULTADO DO SIMULADO</p>
+              <h2 className="mt-1 font-display text-2xl font-bold text-white">{reviewRecord.title}</h2>
+              <p className="mt-1 text-xs text-zinc-300 tabular-nums">
+                Duração: {formatTimer(reviewRecord.durationSec)} · {reviewRecord.correctCount} acertos de{' '}
+                {reviewRecord.totalQuestions} questões
+              </p>
+            </div>
+            <div className="flex items-center gap-4">
+              <div className="text-right">
+                <p className="text-xs text-zinc-400">Aproveitamento</p>
+                <p className="font-mono text-3xl font-bold text-[#D4AF37] tabular-nums">
+                  {reviewRecord.scorePercent}%
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setReviewRecord(null)}
+                className="min-h-[40px] rounded-lg border border-white/15 bg-[#090A0B] px-3.5 py-2 text-xs font-medium text-zinc-200 hover:text-white"
+              >
+                Fechar revisão
+              </button>
+            </div>
+          </div>
+
+          <div className="mt-5 space-y-4">
+            {reviewRecord.questionIds.map((qid, idx) => {
+              const q = questionMap.get(qid);
+              if (!q) return null;
+              const userAns = reviewRecord.answers?.[String(idx)];
+              const isCorrect = userAns === q.correctIndex;
+              return (
+                <div key={`${qid}_${idx}`} className="rounded-xl border border-white/10 bg-[#16191D] p-4">
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <span className="font-mono text-zinc-400">
+                      Questão {idx + 1} · {q.subjectName}
+                    </span>
+                    <span className={`inline-flex items-center gap-1 font-semibold ${isCorrect ? 'text-emerald-400' : 'text-red-400'}`}>
+                      {isCorrect ? <CheckCircle2 className="h-3.5 w-3.5" /> : <XCircle className="h-3.5 w-3.5" />}
+                      {typeof userAns === 'number'
+                        ? isCorrect
+                          ? `Acertou (${LETTERS[userAns]})`
+                          : `Marcou ${LETTERS[userAns]} · Correta: ${LETTERS[q.correctIndex]}`
+                        : `Em branco · Correta: ${LETTERS[q.correctIndex]}`}
+                    </span>
+                  </div>
+                  <p className="mt-2 text-sm text-zinc-200">{q.statement}</p>
+                  <p className="mt-2 text-xs leading-relaxed text-zinc-400">
+                    <strong className="text-zinc-200">Comentário:</strong> {q.explanation}
+                  </p>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* Setup Card */}
+      <div className="rounded-2xl border border-white/10 bg-[#16191D] p-6">
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div>
+            <h2 className="font-display text-lg font-semibold text-white">Configurar Novo Simulado</h2>
+            <p className="mt-1 text-xs text-zinc-400">
+              {weeklyLimit >= 0
+                ? `Plano Gratuito: ${simuladosLast7Days}/${weeklyLimit} simulado utilizado nos últimos 7 dias.`
+                : 'Simulados ilimitados disponíveis no seu plano.'}
+            </p>
+          </div>
+          {weeklyQuotaReached && (
+            <button
+              type="button"
+              onClick={onGoToPlans}
+              className="min-h-[40px] rounded-lg bg-[#D4AF37] px-4 py-2 text-xs font-bold text-[#090A0B]"
+            >
+              Liberar Simulados Ilimitados
+            </button>
+          )}
+        </div>
+
+        <div className="mt-5 grid grid-cols-2 gap-3 sm:grid-cols-5">
+          {(['10', '20', '50', '100', 'custom'] as const).map((mode) => {
+            const isCustom = mode === 'custom';
+            const locked = isCustom && effectivePlanId !== 'premium' && profile.role !== 'admin';
+            return (
+              <button
+                key={mode}
+                type="button"
+                onClick={() => setSelectedMode(mode)}
+                className={`flex min-h-[76px] flex-col justify-between rounded-xl border p-4 text-left transition-colors ${
+                  selectedMode === mode
+                    ? 'border-[#D4AF37] bg-[#1B3022]/60'
+                    : 'border-white/10 bg-[#111316] hover:border-white/25'
+                }`}
+              >
+                <div className="flex items-center justify-between">
+                  <span className="font-mono text-base font-bold text-white">
+                    {isCustom ? 'Personalizado' : `${mode} Q`}
+                  </span>
+                  {locked && <Lock className="h-4 w-4 text-[#D4AF37]" />}
+                </div>
+                <span className="text-xs text-zinc-400">
+                  {isCustom ? 'Escolha matérias (Premium)' : `${Math.round((Number(mode) * 2.5))} min limite`}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+
+        {selectedMode === 'custom' && (
+          <div className="mt-5 rounded-xl border border-white/10 bg-[#111316] p-4">
+            <p className="text-xs font-semibold text-zinc-300">
+              Selecione as matérias do simulado personalizado:
+            </p>
+            <div className="mt-3 flex flex-wrap gap-2">
+              {subjects.map((s) => {
+                const active = customSubjectIds.includes(s.id);
+                return (
+                  <button
+                    key={s.id}
+                    type="button"
+                    onClick={() =>
+                      setCustomSubjectIds((prev) =>
+                        prev.includes(s.id) ? prev.filter((id) => id !== s.id) : [...prev, s.id],
+                      )
+                    }
+                    className={`min-h-[36px] rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${
+                      active
+                        ? 'border-[#D4AF37] bg-[#2E5339] text-white'
+                        : 'border-white/10 bg-[#090A0B] text-zinc-400 hover:text-white'
+                    }`}
+                  >
+                    {s.name}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        <div className="mt-6 flex justify-end">
+          <button
+            type="button"
+            disabled={weeklyQuotaReached}
+            onClick={() => void handleStartSimulado()}
+            className="inline-flex min-h-[46px] items-center gap-2 rounded-lg bg-[#2E5339] px-6 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-[#3D6B4B] disabled:opacity-50"
+          >
+            <Play className="h-4 w-4 text-[#D4AF37]" />
+            Iniciar Simulado Cronometrado
+          </button>
+        </div>
+      </div>
+
+      {/* History List */}
+      <div className="rounded-2xl border border-white/10 bg-[#16191D] p-6">
+        <div className="flex items-center gap-2">
+          <History className="h-4 w-4 text-[#D4AF37]" />
+          <h2 className="font-display text-lg font-semibold text-white">Histórico de Simulados</h2>
+        </div>
+
+        {simulados.length === 0 ? (
+          <p className="mt-4 text-sm text-zinc-400">
+            Nenhum simulado finalizado ainda. Os resultados e gabaritos comentados aparecerão aqui.
+          </p>
+        ) : (
+          <div className="mt-4 divide-y divide-white/10">
+            {simulados.map((sim) => (
+              <div key={sim.id} className="flex flex-wrap items-center justify-between gap-4 py-3.5">
+                <div>
+                  <p className="text-sm font-semibold text-white">{sim.title}</p>
+                  <p className="mt-0.5 flex items-center gap-2 text-xs text-zinc-400 tabular-nums">
+                    <Clock className="h-3.5 w-3.5" />
+                    {formatTimer(sim.durationSec)} · {sim.correctCount}/{sim.totalQuestions} acertos
+                  </p>
+                </div>
+                <div className="flex items-center gap-4">
+                  <span
+                    className={`font-mono text-base font-bold tabular-nums ${
+                      sim.scorePercent >= 70
+                        ? 'text-emerald-400'
+                        : sim.scorePercent >= 50
+                          ? 'text-[#D4AF37]'
+                          : 'text-red-400'
+                    }`}
+                  >
+                    {sim.scorePercent}%
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setReviewRecord(sim)}
+                    className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-white/15 bg-[#090A0B] px-3 py-1.5 text-xs font-medium text-zinc-200 hover:border-[#D4AF37]/50"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" />
+                    Ver gabarito
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};

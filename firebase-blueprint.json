@@ -1,0 +1,283 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Perfil privado do estudante no Sentinela Pro com estatísticas, plano e consentimento LGPD.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "email": { "type": "string", "format": "email", "maxLength": 180 },
+        "targetCareer": { "type": "string", "enum": ["PM", "PC", "PF", "PRF", "Polícia Penal", "Outros"] },
+        "dailyGoal": { "type": "number" },
+        "hoursStudied": { "type": "number" },
+        "streakDays": { "type": "number" },
+        "lastStudyDate": { "type": "string", "maxLength": 20 },
+        "xp": { "type": "number" },
+        "weeklyXp": { "type": "number" },
+        "level": { "type": "number" },
+        "questionsAnswered": { "type": "number" },
+        "questionsCorrect": { "type": "number" },
+        "dailyQuestionsCount": { "type": "number" },
+        "dailyQuestionsDate": { "type": "string", "maxLength": 20 },
+        "role": { "type": "string", "enum": ["student", "admin"] },
+        "planId": { "type": "string", "enum": ["free", "pro", "premium"] },
+        "lgpdAccepted": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "email", "targetCareer", "dailyGoal", "role", "planId", "lgpdAccepted", "createdAt", "updatedAt"]
+    },
+    "LeaderboardEntry": {
+      "title": "LeaderboardEntry",
+      "description": "Projeção pública sem PII para ranking semanal e conquistas.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "targetCareer": { "type": "string", "maxLength": 40 },
+        "xp": { "type": "number" },
+        "weeklyXp": { "type": "number" },
+        "level": { "type": "number" },
+        "streakDays": { "type": "number" },
+        "accuracyRate": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "targetCareer", "xp", "weeklyXp", "level", "streakDays", "accuracyRate", "updatedAt"]
+    },
+    "AdminGrant": {
+      "title": "AdminGrant",
+      "description": "Registro de administradores autorizados.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "email": { "type": "string", "format": "email", "maxLength": 180 },
+        "grantedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "grantedAt"]
+    },
+    "Subject": {
+      "title": "Subject",
+      "description": "Disciplina policial do banco de questões.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64 },
+        "name": { "type": "string", "maxLength": 100 },
+        "slug": { "type": "string", "maxLength": 80 },
+        "description": { "type": "string", "maxLength": 300 },
+        "freeTierAllowed": { "type": "boolean" },
+        "order": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "name", "slug", "description", "freeTierAllowed", "order"]
+    },
+    "Question": {
+      "title": "Question",
+      "description": "Questão de concurso policial com 5 alternativas e explicação.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "subjectId": { "type": "string", "maxLength": 64 },
+        "subjectName": { "type": "string", "maxLength": 100 },
+        "topic": { "type": "string", "maxLength": 120 },
+        "statement": { "type": "string", "maxLength": 3500 },
+        "options": { "type": "array" },
+        "correctIndex": { "type": "number" },
+        "explanation": { "type": "string", "maxLength": 4000 },
+        "difficulty": { "type": "string", "enum": ["Fácil", "Médio", "Difícil"] },
+        "banca": { "type": "string", "maxLength": 80 },
+        "year": { "type": "number" },
+        "examName": { "type": "string", "maxLength": 140 },
+        "isOriginal": { "type": "boolean" },
+        "sourceLabel": { "type": "string", "maxLength": 160 },
+        "active": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "subjectId", "subjectName", "topic", "statement", "options", "correctIndex", "explanation", "difficulty", "banca", "isOriginal", "sourceLabel", "active"]
+    },
+    "QuestionAttempt": {
+      "title": "QuestionAttempt",
+      "description": "Registro individual de resposta a uma questão.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "uid": { "type": "string", "maxLength": 128 },
+        "questionId": { "type": "string", "maxLength": 128 },
+        "subjectId": { "type": "string", "maxLength": 64 },
+        "selectedIndex": { "type": "number" },
+        "isCorrect": { "type": "boolean" },
+        "timeSpentSec": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "questionId", "subjectId", "selectedIndex", "isCorrect", "createdAt"]
+    },
+    "ErrorNotebookItem": {
+      "title": "ErrorNotebookItem",
+      "description": "Item automático do caderno de erros do candidato.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "questionId": { "type": "string", "maxLength": 128 },
+        "subjectId": { "type": "string", "maxLength": 64 },
+        "subjectName": { "type": "string", "maxLength": 100 },
+        "topic": { "type": "string", "maxLength": 120 },
+        "errorCount": { "type": "number" },
+        "lastSelectedIndex": { "type": "number" },
+        "mastered": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "questionId", "subjectId", "subjectName", "topic", "errorCount", "lastSelectedIndex", "mastered", "updatedAt"]
+    },
+    "FavoriteQuestion": {
+      "title": "FavoriteQuestion",
+      "description": "Questão favoritada pelo estudante.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "questionId": { "type": "string", "maxLength": 128 },
+        "subjectId": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "questionId", "subjectId", "createdAt"]
+    },
+    "SimuladoRecord": {
+      "title": "SimuladoRecord",
+      "description": "Simulado realizado ou em andamento.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "uid": { "type": "string", "maxLength": 128 },
+        "title": { "type": "string", "maxLength": 140 },
+        "mode": { "type": "string", "enum": ["10", "20", "50", "100", "custom"] },
+        "totalQuestions": { "type": "number" },
+        "correctCount": { "type": "number" },
+        "scorePercent": { "type": "number" },
+        "durationSec": { "type": "number" },
+        "timeLimitSec": { "type": "number" },
+        "status": { "type": "string", "enum": ["in_progress", "completed"] },
+        "questionIds": { "type": "array" },
+        "answers": { "type": "object" },
+        "markedReview": { "type": "array" },
+        "startedAt": { "type": "string", "format": "date-time" },
+        "completedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "title", "mode", "totalQuestions", "correctCount", "scorePercent", "durationSec", "timeLimitSec", "status", "questionIds", "startedAt"]
+    },
+    "StudyPlan": {
+      "title": "StudyPlan",
+      "description": "Cronograma de estudos e metas diárias do candidato.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "targetCareer": { "type": "string", "maxLength": 40 },
+        "dailyHours": { "type": "number" },
+        "prioritySubjects": { "type": "array" },
+        "tasks": { "type": "array" },
+        "aiSummary": { "type": "string", "maxLength": 6000 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "targetCareer", "dailyHours", "prioritySubjects", "tasks", "updatedAt"]
+    },
+    "PlanConfig": {
+      "title": "PlanConfig",
+      "description": "Configuração pública de preços e limites dos planos.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "enum": ["free", "pro", "premium"] },
+        "name": { "type": "string", "maxLength": 60 },
+        "priceBrl": { "type": "number" },
+        "dailyQuestionLimit": { "type": "number" },
+        "weeklySimuladoLimit": { "type": "number" },
+        "aiDailyLimit": { "type": "number" },
+        "features": { "type": "array" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "name", "priceBrl", "dailyQuestionLimit", "weeklySimuladoLimit", "aiDailyLimit", "features"]
+    },
+    "Announcement": {
+      "title": "Announcement",
+      "description": "Aviso oficial publicado pelo administrador.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "title": { "type": "string", "maxLength": 140 },
+        "body": { "type": "string", "maxLength": 2000 },
+        "priority": { "type": "string", "enum": ["info", "important", "urgent"] },
+        "active": { "type": "boolean" },
+        "authorId": { "type": "string", "maxLength": 128 },
+        "publishedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "title", "body", "priority", "active", "authorId", "publishedAt"]
+    },
+    "Challenge": {
+      "title": "Challenge",
+      "description": "Desafio semanal de preparação.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "title": { "type": "string", "maxLength": 120 },
+        "description": { "type": "string", "maxLength": 400 },
+        "targetCount": { "type": "number" },
+        "xpReward": { "type": "number" },
+        "metricType": { "type": "string", "enum": ["questions", "simulados", "streak", "errors_mastered"] },
+        "active": { "type": "boolean" }
+      },
+      "required": ["id", "title", "description", "targetCount", "xpReward", "metricType", "active"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Perfil privado e métricas individuais do estudante."
+    },
+    "/leaderboard/{userId}": {
+      "schema": { "$ref": "#/entities/LeaderboardEntry" },
+      "description": "Ranking semanal público sem dados pessoais sensíveis."
+    },
+    "/admins/{userId}": {
+      "schema": { "$ref": "#/entities/AdminGrant" },
+      "description": "Lista de administradores autorizados."
+    },
+    "/subjects/{subjectId}": {
+      "schema": { "$ref": "#/entities/Subject" },
+      "description": "Catálogo das 12 matérias policiais."
+    },
+    "/questions/{questionId}": {
+      "schema": { "$ref": "#/entities/Question" },
+      "description": "Banco oficial e autoral de questões."
+    },
+    "/users/{userId}/attempts/{attemptId}": {
+      "schema": { "$ref": "#/entities/QuestionAttempt" },
+      "description": "Histórico individual de questões respondidas."
+    },
+    "/users/{userId}/errorBook/{questionId}": {
+      "schema": { "$ref": "#/entities/ErrorNotebookItem" },
+      "description": "Caderno de erros automático por usuário."
+    },
+    "/users/{userId}/favorites/{questionId}": {
+      "schema": { "$ref": "#/entities/FavoriteQuestion" },
+      "description": "Questões favoritadas pelo usuário."
+    },
+    "/users/{userId}/simulados/{simuladoId}": {
+      "schema": { "$ref": "#/entities/SimuladoRecord" },
+      "description": "Simulados realizados e em andamento."
+    },
+    "/users/{userId}/studyPlans/{planId}": {
+      "schema": { "$ref": "#/entities/StudyPlan" },
+      "description": "Cronograma de estudos personalizado."
+    },
+    "/planConfigs/{planId}": {
+      "schema": { "$ref": "#/entities/PlanConfig" },
+      "description": "Configuração dos planos Gratuito, PRO e PREMIUM."
+    },
+    "/announcements/{announcementId}": {
+      "schema": { "$ref": "#/entities/Announcement" },
+      "description": "Avisos publicados no painel."
+    },
+    "/challenges/{challengeId}": {
+      "schema": { "$ref": "#/entities/Challenge" },
+      "description": "Desafios semanais de estudo."
+    }
+  }
+}
