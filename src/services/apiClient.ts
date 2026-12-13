@@ -50,7 +50,11 @@ export async function createCheckout(planId: PlanId, method: 'pix' | 'card' | 'c
   return parseJsonResponse(res);
 }
 
-export async function verifyPaymentOnServer(params: { mpPaymentId?: string; mpPreapprovalId?: string }): Promise<{
+export async function verifyPaymentOnServer(params: {
+  mpPaymentId?: string;
+  mpPreapprovalId?: string;
+  orderId?: string;
+}): Promise<{
   verified: boolean;
   status: string;
   planId?: PlanId;

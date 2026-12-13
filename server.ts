@@ -33,6 +33,8 @@ import {
   cancelMercadoPagoSubscription,
   createMercadoPagoCheckout,
   isMercadoPagoConfigured,
+  syncLedgerFromMercadoPago,
+  syncUserSubscriptionFromMercadoPago,
   verifyAndSyncMercadoPagoPayment,
   verifyMercadoPagoSignature,
 } from './server/mercadopago.ts';
@@ -128,10 +130,14 @@ async function startServer() {
   });
 
   // Current User Subscription & Quota
-  app.get('/api/subscription/me', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.get('/api/subscription/me', requireAuth, async (req: AuthenticatedRequest, res) => {
     const uid = req.user!.uid;
     const email = req.user!.email || '';
     const displayName = (req.user!.name as string | undefined) || email.split('@')[0] || 'Candidato';
+    const initialSub = getEffectiveSubscription(uid, email, displayName);
+    if (initialSub.planId === 'free' && isMercadoPagoConfigured()) {
+      await syncUserSubscriptionFromMercadoPago(uid, email).catch(() => undefined);
+    }
     const subscription = getEffectiveSubscription(uid, email, displayName);
     const plans = getPlanConfigs();
     const activePlan = plans[subscription.planId] || plans.free;
@@ -186,7 +192,11 @@ async function startServer() {
   // Explicit Server Verification of a Mercado Pago Payment / Preapproval
   app.post('/api/payments/verify', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
-      const { mpPaymentId, mpPreapprovalId } = req.body as { mpPaymentId?: string; mpPreapprovalId?: string };
+      const { mpPaymentId, mpPreapprovalId, orderId } = req.body as {
+        mpPaymentId?: string;
+        mpPreapprovalId?: string;
+        orderId?: string;
+      };
       if (!isMercadoPagoConfigured()) {
         res.status(503).json({ error: 'Mercado Pago não configurado no servidor.' });
         return;
@@ -201,7 +211,19 @@ async function startServer() {
         res.json({ ...result, subscription: getEffectiveSubscription(req.user!.uid, req.user!.email || '') });
         return;
       }
-      res.status(400).json({ error: 'Informe mpPaymentId ou mpPreapprovalId.' });
+      if (orderId) {
+        await syncUserSubscriptionFromMercadoPago(req.user!.uid, req.user!.email || '', true);
+        const subscription = getEffectiveSubscription(req.user!.uid, req.user!.email || '');
+        const verified = subscription.planId !== 'free' && subscription.status === 'active';
+        res.json({
+          verified,
+          status: verified ? 'approved' : 'pending',
+          planId: verified ? subscription.planId : undefined,
+          subscription,
+        });
+        return;
+      }
+      res.status(400).json({ error: 'Informe mpPaymentId, mpPreapprovalId ou orderId.' });
     } catch (err) {
       res.status(500).json({
         error: err instanceof Error ? err.message : 'Erro ao validar pagamento.',
@@ -415,7 +437,10 @@ async function startServer() {
   });
 
   // Admin API Endpoints
-  app.get('/api/admin/overview', requireAdmin, (_req, res) => {
+  app.get('/api/admin/overview', requireAdmin, async (_req, res) => {
+    if (isMercadoPagoConfigured()) {
+      await syncLedgerFromMercadoPago(false).catch(() => undefined);
+    }
     const plans = getPlanConfigs();
     const subscriptions = getAllSubscriptions();
     const payments = getAllPayments();
@@ -493,7 +518,8 @@ async function startServer() {
   });
 
   // Vite Dev Middleware or Static Production Build
-  if (process.env.NODE_ENV !== 'production') {
+  if ((process.env.NODE_ENV || '').trim().toLowerCase() !== 'production') {
+    app.use(express.static(path.resolve(process.cwd(), 'public')));
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
@@ -511,6 +537,9 @@ async function startServer() {
   const PORT = Number(process.env.PORT) || 3000;
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`SENTINELA PRO server listening on http://0.0.0.0:${PORT}`);
+    if (isMercadoPagoConfigured()) {
+      void syncLedgerFromMercadoPago(true).catch(() => undefined);
+    }
   });
 }
 

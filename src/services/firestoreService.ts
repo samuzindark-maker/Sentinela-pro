@@ -43,6 +43,10 @@ export function getTodayKey(): string {
   return new Date().toISOString().slice(0, 10);
 }
 
+function stripUndefined<T extends Record<string, unknown>>(obj: T): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(obj).filter(([, v]) => v !== undefined));
+}
+
 export function computeLevelFromXp(xp: number): number {
   return Math.max(1, Math.min(100, Math.floor(xp / 250) + 1));
 }
@@ -56,83 +60,116 @@ export function getRankTitle(level: number): string {
   return 'Recruta';
 }
 
-export async function ensureUserProfile(
+const inFlightEnsureProfile = new Map<string, Promise<UserProfile>>();
+
+export function ensureUserProfile(
   firebaseUser: User,
   overrides?: { displayName?: string; targetCareer?: TargetCareer; dailyGoal?: number },
 ): Promise<UserProfile> {
-  const userRef = doc(db, 'users', firebaseUser.uid);
-  const path = `users/${firebaseUser.uid}`;
-  try {
-    const snap = await getDoc(userRef);
-    const today = getTodayKey();
-    const isPrimaryAdmin =
-      firebaseUser.emailVerified &&
-      (firebaseUser.email || '').trim().toLowerCase() === PRIMARY_ADMIN_EMAIL;
-
-    if (snap.exists()) {
-      const data = snap.data() as UserProfile;
-      // Reset daily question counter if date changed
-      if (data.dailyQuestionsDate !== today) {
-        const updatePayload: Record<string, unknown> = {
-          dailyQuestionsCount: 0,
-          dailyQuestionsDate: today,
-          updatedAt: serverTimestamp(),
-        };
-        await updateDoc(userRef, updatePayload);
-        return { ...data, dailyQuestionsCount: 0, dailyQuestionsDate: today };
+  const existingPromise = inFlightEnsureProfile.get(firebaseUser.uid);
+  if (existingPromise) {
+    if (!overrides) return existingPromise;
+    return existingPromise.then(async (profile) => {
+      const patch: Partial<Pick<UserProfile, 'displayName' | 'targetCareer' | 'dailyGoal'>> = {};
+      if (overrides.displayName?.trim() && overrides.displayName.trim() !== profile.displayName) {
+        patch.displayName = overrides.displayName.trim().slice(0, 100);
       }
-      return data;
-    }
-
-    const displayName =
-      overrides?.displayName?.trim() ||
-      firebaseUser.displayName?.trim() ||
-      firebaseUser.email?.split('@')[0] ||
-      'Candidato';
-
-    const newProfile: Record<string, unknown> = {
-      uid: firebaseUser.uid,
-      displayName: displayName.slice(0, 100),
-      email: (firebaseUser.email || '').slice(0, 180),
-      targetCareer: overrides?.targetCareer || 'PF',
-      dailyGoal: overrides?.dailyGoal || 20,
-      hoursStudied: 0,
-      streakDays: 1,
-      lastStudyDate: today,
-      xp: 0,
-      weeklyXp: 0,
-      level: 1,
-      questionsAnswered: 0,
-      questionsCorrect: 0,
-      dailyQuestionsCount: 0,
-      dailyQuestionsDate: today,
-      role: isPrimaryAdmin ? 'admin' : 'student',
-      planId: 'free',
-      lgpdAccepted: true,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    };
-    if (firebaseUser.photoURL) {
-      newProfile.photoURL = firebaseUser.photoURL.slice(0, 500);
-    }
-
-    await setDoc(userRef, newProfile);
-    await syncLeaderboardEntry({
-      uid: firebaseUser.uid,
-      displayName: String(newProfile.displayName),
-      targetCareer: String(newProfile.targetCareer),
-      xp: 0,
-      weeklyXp: 0,
-      level: 1,
-      streakDays: 1,
-      accuracyRate: 0,
+      if (overrides.targetCareer && overrides.targetCareer !== profile.targetCareer) {
+        patch.targetCareer = overrides.targetCareer;
+      }
+      if (typeof overrides.dailyGoal === 'number' && overrides.dailyGoal !== profile.dailyGoal) {
+        patch.dailyGoal = overrides.dailyGoal;
+      }
+      if (Object.keys(patch).length > 0) {
+        await updateUserProfileFields(firebaseUser.uid, patch).catch(() => undefined);
+        return { ...profile, ...patch };
+      }
+      return profile;
     });
-    return {
-      ...(newProfile as unknown as UserProfile),
-    };
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
   }
+
+  const run = (async (): Promise<UserProfile> => {
+    const userRef = doc(db, 'users', firebaseUser.uid);
+    const path = `users/${firebaseUser.uid}`;
+    try {
+      const snap = await getDoc(userRef);
+      const today = getTodayKey();
+      const isPrimaryAdmin =
+        firebaseUser.emailVerified &&
+        (firebaseUser.email || '').trim().toLowerCase() === PRIMARY_ADMIN_EMAIL;
+
+      if (snap.exists()) {
+        const data = snap.data() as UserProfile;
+        // Reset daily question counter if date changed
+        if (data.dailyQuestionsDate !== today) {
+          const updatePayload: Record<string, unknown> = {
+            dailyQuestionsCount: 0,
+            dailyQuestionsDate: today,
+            updatedAt: serverTimestamp(),
+          };
+          await updateDoc(userRef, updatePayload);
+          return { ...data, dailyQuestionsCount: 0, dailyQuestionsDate: today };
+        }
+        return data;
+      }
+
+      const displayName =
+        overrides?.displayName?.trim() ||
+        firebaseUser.displayName?.trim() ||
+        firebaseUser.email?.split('@')[0] ||
+        'Candidato';
+
+      const newProfile: Record<string, unknown> = {
+        uid: firebaseUser.uid,
+        displayName: displayName.slice(0, 100),
+        email: (firebaseUser.email || '').slice(0, 180),
+        targetCareer: overrides?.targetCareer || 'PF',
+        dailyGoal: overrides?.dailyGoal || 20,
+        hoursStudied: 0,
+        streakDays: 1,
+        lastStudyDate: today,
+        xp: 0,
+        weeklyXp: 0,
+        level: 1,
+        questionsAnswered: 0,
+        questionsCorrect: 0,
+        dailyQuestionsCount: 0,
+        dailyQuestionsDate: today,
+        role: isPrimaryAdmin ? 'admin' : 'student',
+        planId: 'free',
+        lgpdAccepted: true,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      };
+      if (firebaseUser.photoURL) {
+        newProfile.photoURL = firebaseUser.photoURL.slice(0, 500);
+      }
+
+      await setDoc(userRef, newProfile);
+      await syncLeaderboardEntry({
+        uid: firebaseUser.uid,
+        displayName: String(newProfile.displayName),
+        targetCareer: String(newProfile.targetCareer),
+        xp: 0,
+        weeklyXp: 0,
+        level: 1,
+        streakDays: 1,
+        accuracyRate: 0,
+      }).catch(() => undefined);
+      return {
+        ...(newProfile as unknown as UserProfile),
+      };
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, path);
+    } finally {
+      inFlightEnsureProfile.delete(firebaseUser.uid);
+    }
+  })();
+
+  if (!overrides) {
+    inFlightEnsureProfile.set(firebaseUser.uid, run);
+  }
+  return run;
 }
 
 export async function updateUserProfileFields(
@@ -142,7 +179,7 @@ export async function updateUserProfileFields(
   const path = `users/${uid}`;
   try {
     await updateDoc(doc(db, 'users', uid), {
-      ...patch,
+      ...stripUndefined(patch),
       updatedAt: serverTimestamp(),
     });
   } catch (error) {
@@ -426,7 +463,7 @@ export async function createSimuladoInFirestore(simulado: Omit<SimuladoRecord, '
   const path = `users/${simulado.uid}/simulados/${simulado.id}`;
   try {
     await setDoc(doc(db, 'users', simulado.uid, 'simulados', simulado.id), {
-      ...simulado,
+      ...stripUndefined(simulado),
       startedAt: serverTimestamp(),
     });
   } catch (error) {
@@ -533,7 +570,7 @@ export async function saveStudyPlan(plan: Omit<StudyPlan, 'updatedAt'>): Promise
   const path = `users/${plan.uid}/studyPlans/current`;
   try {
     await setDoc(doc(db, 'users', plan.uid, 'studyPlans', 'current'), {
-      ...plan,
+      ...stripUndefined(plan),
       updatedAt: serverTimestamp(),
     });
   } catch (error) {

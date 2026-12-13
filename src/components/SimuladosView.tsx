@@ -153,7 +153,7 @@ export const SimuladosView: React.FC<SimuladosViewProps> = ({
       uid: profile.uid,
       title,
       mode: selectedMode,
-      subjectIds: customSubjectIds.length > 0 ? customSubjectIds : undefined,
+      ...(customSubjectIds.length > 0 ? { subjectIds: customSubjectIds.slice(0, 20) } : {}),
       totalQuestions: chosenQuestions.length,
       correctCount: 0,
       scorePercent: 0,

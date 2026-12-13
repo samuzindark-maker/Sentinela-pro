@@ -117,12 +117,43 @@ export const PlansAndProfileView: React.FC<PlansAndProfileViewProps> = ({
     }
   };
 
+  useEffect(() => {
+    if (!activePayment || activePayment.status !== 'pending') return;
+    let cancelled = false;
+    let attempts = 0;
+
+    const timer = window.setInterval(async () => {
+      if (cancelled || attempts >= 60) return;
+      attempts += 1;
+      try {
+        const res = await verifyPaymentOnServer({
+          mpPaymentId: activePayment.mpPaymentId,
+          mpPreapprovalId: activePayment.mpPreapprovalId,
+          orderId: activePayment.id,
+        });
+        if (!cancelled && res.verified) {
+          setActivePayment(null);
+          await onSubscriptionRefresh();
+          showToast('Pagamento confirmado pelo Mercado Pago! Seu plano foi liberado.', 'success');
+        }
+      } catch {
+        // Silent retry during background polling
+      }
+    }, 5000);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [activePayment, onSubscriptionRefresh, showToast]);
+
   const handleVerifyPayment = async (payment: ServerPaymentRecord) => {
     setVerifyingPayment(true);
     try {
       const res = await verifyPaymentOnServer({
         mpPaymentId: payment.mpPaymentId,
         mpPreapprovalId: payment.mpPreapprovalId,
+        orderId: payment.id,
       });
       await onSubscriptionRefresh();
       if (res.verified) {
@@ -566,7 +597,7 @@ export const PlansAndProfileView: React.FC<PlansAndProfileViewProps> = ({
                     </td>
                     <td className="py-3 pr-4 font-mono uppercase text-[#D4AF37]">{p.status}</td>
                     <td className="py-3">
-                      {p.status === 'pending' && (p.mpPaymentId || p.mpPreapprovalId) ? (
+                      {p.status === 'pending' ? (
                         <button
                           type="button"
                           onClick={() => void handleVerifyPayment(p)}

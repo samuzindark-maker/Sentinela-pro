@@ -4,7 +4,7 @@
  */
 
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { onAuthStateChanged, type User } from 'firebase/auth';
+import { onAuthStateChanged, signOut, type User } from 'firebase/auth';
 import {
   BookOpen,
   ClipboardCheck,
@@ -101,6 +101,8 @@ const SentinelaWorkspace: React.FC = () => {
   const [questionSubjectFilter, setQuestionSubjectFilter] = useState<string>('all');
 
   const [loadingWorkspace, setLoadingWorkspace] = useState(false);
+  const [workspaceError, setWorkspaceError] = useState<string | null>(null);
+  const [bootstrapAttempt, setBootstrapAttempt] = useState(0);
   const [plans, setPlans] = useState<PlanConfig[]>(DEFAULT_PLANS_ARRAY);
   const [mercadoPagoConfigured, setMercadoPagoConfigured] = useState(false);
 
@@ -219,12 +221,21 @@ const SentinelaWorkspace: React.FC = () => {
     if (!authReady || !firebaseUser) return;
     let cancelled = false;
 
+    const withTimeout = <T,>(promise: Promise<T>, ms: number, label: string): Promise<T> =>
+      Promise.race([
+        promise,
+        new Promise<T>((_, reject) =>
+          setTimeout(() => reject(new Error(`Tempo esgotado em ${label}.`)), ms),
+        ),
+      ]);
+
     const bootstrapUser = async () => {
       setLoadingWorkspace(true);
+      setWorkspaceError(null);
       try {
         const [ensuredProfile, subResponse] = await Promise.all([
-          ensureUserProfile(firebaseUser),
-          fetchMySubscription().catch(() => null),
+          withTimeout(ensureUserProfile(firebaseUser), 12000, 'sincronização do perfil'),
+          withTimeout(fetchMySubscription().catch(() => null), 8000, 'assinatura').catch(() => null),
         ]);
         if (cancelled) return;
 
@@ -250,11 +261,16 @@ const SentinelaWorkspace: React.FC = () => {
           setIsAdmin(userIsAdmin);
         }
 
-        const alreadySeeded = await refreshStudyData(firebaseUser.uid);
+        const alreadySeeded = await withTimeout(
+          refreshStudyData(firebaseUser.uid),
+          12000,
+          'carregamento do catálogo',
+        ).catch(() => true);
+
         if (userIsAdmin && !alreadySeeded && !cancelled) {
           try {
-            await adminSeedCatalogToFirestore(firebaseUser.uid);
-            await refreshStudyData(firebaseUser.uid);
+            await withTimeout(adminSeedCatalogToFirestore(firebaseUser.uid), 12000, 'seed');
+            await refreshStudyData(firebaseUser.uid).catch(() => true);
           } catch {
             // Admin can also trigger manual seed inside Painel Administrativo
           }
@@ -296,10 +312,9 @@ const SentinelaWorkspace: React.FC = () => {
         }
       } catch (err) {
         if (!cancelled) {
-          showToast(
-            err instanceof Error ? err.message : 'Erro ao carregar sua área de preparação.',
-            'error',
-          );
+          const msg = err instanceof Error ? err.message : 'Erro ao carregar sua área de preparação.';
+          setWorkspaceError(msg);
+          showToast(msg, 'error');
         }
       } finally {
         if (!cancelled) {
@@ -312,7 +327,7 @@ const SentinelaWorkspace: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [authReady, firebaseUser, refreshStudyData, refreshSubscription, showToast]);
+  }, [authReady, firebaseUser, bootstrapAttempt, refreshStudyData, refreshSubscription, showToast]);
 
   const effectivePlanId: PlanId = useMemo(() => {
     if (subscription) return subscription.planId;
@@ -364,8 +379,42 @@ const SentinelaWorkspace: React.FC = () => {
     );
   }
 
-  // Loading authenticated profile
+  // Loading or error state for authenticated profile
   if (loadingWorkspace || !profile) {
+    if (!loadingWorkspace && workspaceError) {
+      return (
+        <div className="flex min-h-screen flex-col items-center justify-center bg-[#090A0B] p-6 text-[#F2F4F3]">
+          <div className="w-full max-w-md rounded-2xl border border-white/15 bg-[#16191D] p-6 text-center">
+            <ShieldLogo size="lg" />
+            <h2 className="mt-4 font-display text-lg font-bold text-white">
+              Não foi possível sincronizar seu perfil
+            </h2>
+            <p className="mt-2 text-xs leading-relaxed text-zinc-400">
+              {workspaceError.startsWith('{')
+                ? 'Erro de permissão ou conexão com o Firebase Firestore. Verifique sua internet ou tente entrar novamente.'
+                : workspaceError}
+            </p>
+            <div className="mt-5 flex flex-col gap-2.5 sm:flex-row">
+              <button
+                type="button"
+                onClick={() => setBootstrapAttempt((n) => n + 1)}
+                className="min-h-[44px] flex-1 rounded-lg bg-[#2E5339] px-4 py-2 text-xs font-semibold text-white hover:bg-[#3D6B4B]"
+              >
+                Tentar novamente
+              </button>
+              <button
+                type="button"
+                onClick={() => void signOut(auth)}
+                className="min-h-[44px] flex-1 rounded-lg border border-white/15 bg-[#090A0B] px-4 py-2 text-xs font-semibold text-zinc-300 hover:text-white"
+              >
+                Sair da conta
+              </button>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
     return (
       <div className="flex min-h-screen flex-col items-center justify-center bg-[#090A0B] text-[#F2F4F3]">
         <ShieldLogo size="lg" />

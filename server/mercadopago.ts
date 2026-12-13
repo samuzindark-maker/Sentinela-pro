@@ -369,6 +369,275 @@ export async function verifyAndSyncMercadoPagoPayment(mpId: string, topic: 'paym
   return { verified: false, status: normalizedStatus };
 }
 
+const GLOBAL_SYNC_COOLDOWN_MS = 60_000;
+const USER_SYNC_COOLDOWN_MS = 25_000;
+const MP_FETCH_TIMEOUT_MS = 4_500;
+
+let lastGlobalSyncAt = 0;
+let inFlightGlobalSync: Promise<void> | null = null;
+const userSyncLastChecked = new Map<string, number>();
+const inFlightUserSync = new Map<string, Promise<void>>();
+
+interface ParsedExternalRef {
+  orderId?: string;
+  uid?: string;
+  planId?: PlanId;
+}
+
+function parseExternalReference(raw?: unknown): ParsedExternalRef {
+  if (typeof raw !== 'string' || !raw.trim()) return {};
+  try {
+    const parsed = JSON.parse(raw) as ParsedExternalRef;
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+async function applyApprovedPaymentData(data: Record<string, unknown>, expectedUid?: string): Promise<boolean> {
+  if (data.status !== 'approved') return false;
+  const plans = getPlanConfigs();
+  const parsedRef = parseExternalReference(data.external_reference);
+  const mpId = String(data.id ?? '');
+  const existingRecord =
+    (mpId ? findPaymentByIdOrMpId(mpId) : undefined) ||
+    (parsedRef.orderId ? findPaymentByIdOrMpId(parsedRef.orderId) : undefined);
+
+  const uid = parsedRef.uid || existingRecord?.uid;
+  const planId = parsedRef.planId || existingRecord?.planId;
+  if (!uid || !planId || planId === 'free' || !plans[planId]) return false;
+  if (expectedUid && uid !== expectedUid) return false;
+
+  const paidAmount = Number(data.transaction_amount ?? 0);
+  if (paidAmount + 0.01 < plans[planId].priceBrl) return false;
+
+  const paidAtRaw = (data.date_approved as string | undefined) || (data.date_created as string | undefined);
+  const paidAtMs = paidAtRaw ? new Date(paidAtRaw).getTime() : Date.now();
+  const safePaidAtMs = Number.isFinite(paidAtMs) ? paidAtMs : Date.now();
+  const periodStart = new Date(safePaidAtMs);
+  const periodEnd = new Date(safePaidAtMs + 30 * 24 * 60 * 60 * 1000);
+
+  const payerObj = (data.payer as { email?: string } | undefined) || {};
+  const email = payerObj.email || existingRecord?.email || '';
+  const paymentMethodId = String(data.payment_method_id || '');
+  const method: 'pix' | 'card' | 'checkout_pro' =
+    existingRecord?.method || (paymentMethodId === 'pix' ? 'pix' : 'checkout_pro');
+
+  const recordId = existingRecord?.id || parsedRef.orderId || `MP_${mpId}`;
+  await addPaymentRecord({
+    id: recordId,
+    uid,
+    email,
+    planId,
+    amountBrl: paidAmount,
+    method,
+    status: 'approved',
+    mpPaymentId: mpId || existingRecord?.mpPaymentId,
+    mpPreferenceId: existingRecord?.mpPreferenceId,
+    pixQrCode: existingRecord?.pixQrCode,
+    pixQrCodeBase64: existingRecord?.pixQrCodeBase64,
+    checkoutUrl: existingRecord?.checkoutUrl,
+    createdAt: existingRecord?.createdAt || periodStart.toISOString(),
+    verifiedAt: new Date().toISOString(),
+  });
+
+  if (periodEnd.getTime() <= Date.now()) {
+    return false;
+  }
+
+  const currentSub = getEffectiveSubscription(uid, email);
+  const currentStartMs = currentSub.currentPeriodStart ? new Date(currentSub.currentPeriodStart).getTime() : 0;
+  if (currentSub.planId === 'free' || currentSub.status !== 'active' || currentStartMs < safePaidAtMs) {
+    await upsertSubscription({
+      ...currentSub,
+      uid,
+      email: email || currentSub.email,
+      planId,
+      status: 'active',
+      gateway: 'mercadopago',
+      paymentMethod: method,
+      lastPaymentId: mpId || currentSub.lastPaymentId,
+      autoRenew: false,
+      currentPeriodStart: periodStart.toISOString(),
+      currentPeriodEnd: periodEnd.toISOString(),
+      updatedAt: new Date().toISOString(),
+    });
+  }
+  return true;
+}
+
+async function applyAuthorizedPreapprovalData(sub: Record<string, unknown>, expectedUid?: string): Promise<boolean> {
+  if (sub.status !== 'authorized') return false;
+  const plans = getPlanConfigs();
+  const parsedRef = parseExternalReference(sub.external_reference);
+  const mpPreapprovalId = String(sub.id ?? '');
+  const existingRecord =
+    (mpPreapprovalId ? findPaymentByIdOrMpId(mpPreapprovalId) : undefined) ||
+    (parsedRef.orderId ? findPaymentByIdOrMpId(parsedRef.orderId) : undefined);
+
+  const uid = parsedRef.uid || existingRecord?.uid;
+  const planId = parsedRef.planId || existingRecord?.planId;
+  if (!uid || !planId || planId === 'free' || !plans[planId]) return false;
+  if (expectedUid && uid !== expectedUid) return false;
+
+  const autoRecurring = (sub.auto_recurring as { transaction_amount?: number } | undefined) || {};
+  const paidAmount = Number(autoRecurring.transaction_amount ?? 0);
+  if (paidAmount + 0.01 < plans[planId].priceBrl) return false;
+
+  const startedRaw = (sub.date_created as string | undefined) || (sub.last_modified as string | undefined);
+  const startedMs = startedRaw ? new Date(startedRaw).getTime() : Date.now();
+  const safeStartedMs = Number.isFinite(startedMs) ? startedMs : Date.now();
+
+  const nextPayRaw = sub.next_payment_date as string | undefined;
+  const nextPayMs = nextPayRaw ? new Date(nextPayRaw).getTime() : 0;
+  const periodEndMs =
+    Number.isFinite(nextPayMs) && nextPayMs > Date.now()
+      ? nextPayMs + 2 * 24 * 60 * 60 * 1000
+      : Date.now() + 30 * 24 * 60 * 60 * 1000;
+
+  const email = (sub.payer_email as string | undefined) || existingRecord?.email || '';
+  const recordId = existingRecord?.id || parsedRef.orderId || `MP_PRE_${mpPreapprovalId}`;
+
+  await addPaymentRecord({
+    id: recordId,
+    uid,
+    email,
+    planId,
+    amountBrl: paidAmount,
+    method: 'card',
+    status: 'approved',
+    mpPreapprovalId: mpPreapprovalId || existingRecord?.mpPreapprovalId,
+    checkoutUrl: (sub.init_point as string | undefined) || existingRecord?.checkoutUrl,
+    createdAt: existingRecord?.createdAt || new Date(safeStartedMs).toISOString(),
+    verifiedAt: new Date().toISOString(),
+  });
+
+  const currentSub = getEffectiveSubscription(uid, email);
+  const currentEndMs = currentSub.currentPeriodEnd ? new Date(currentSub.currentPeriodEnd).getTime() : 0;
+  if (currentSub.planId === 'free' || currentSub.status !== 'active' || currentEndMs < periodEndMs) {
+    await upsertSubscription({
+      ...currentSub,
+      uid,
+      email: email || currentSub.email,
+      planId,
+      status: 'active',
+      gateway: 'mercadopago',
+      paymentMethod: 'card',
+      preapprovalId: mpPreapprovalId || currentSub.preapprovalId,
+      autoRenew: true,
+      currentPeriodStart: new Date(safeStartedMs).toISOString(),
+      currentPeriodEnd: new Date(periodEndMs).toISOString(),
+      updatedAt: new Date().toISOString(),
+    });
+  }
+  return true;
+}
+
+export async function syncLedgerFromMercadoPago(force = false): Promise<void> {
+  if (!isMercadoPagoConfigured()) return;
+  if (!force && Date.now() - lastGlobalSyncAt < GLOBAL_SYNC_COOLDOWN_MS) return;
+  if (inFlightGlobalSync) return inFlightGlobalSync;
+
+  const run = (async () => {
+    const token = getAccessToken();
+    const [paymentsRes, preapprovalsRes] = await Promise.allSettled([
+      fetch(`${MP_API_BASE}/v1/payments/search?status=approved&sort=date_approved&criteria=desc&limit=100`, {
+        headers: { Authorization: `Bearer ${token}` },
+        signal: AbortSignal.timeout(MP_FETCH_TIMEOUT_MS),
+      }),
+      fetch(`${MP_API_BASE}/preapproval/search?status=authorized&limit=100`, {
+        headers: { Authorization: `Bearer ${token}` },
+        signal: AbortSignal.timeout(MP_FETCH_TIMEOUT_MS),
+      }),
+    ]);
+
+    if (paymentsRes.status === 'fulfilled' && paymentsRes.value.ok) {
+      const payload = (await paymentsRes.value.json().catch(() => ({}))) as {
+        results?: Record<string, unknown>[];
+      };
+      for (const item of payload.results || []) {
+        await applyApprovedPaymentData(item).catch(() => false);
+      }
+    }
+
+    if (preapprovalsRes.status === 'fulfilled' && preapprovalsRes.value.ok) {
+      const payload = (await preapprovalsRes.value.json().catch(() => ({}))) as {
+        results?: Record<string, unknown>[];
+      };
+      for (const item of payload.results || []) {
+        await applyAuthorizedPreapprovalData(item).catch(() => false);
+      }
+    }
+
+    lastGlobalSyncAt = Date.now();
+  })().finally(() => {
+    inFlightGlobalSync = null;
+  });
+
+  inFlightGlobalSync = run;
+  return run;
+}
+
+export async function syncUserSubscriptionFromMercadoPago(
+  uid: string,
+  email: string,
+  force = false,
+): Promise<void> {
+  if (!isMercadoPagoConfigured() || !uid) return;
+  const lastCheck = userSyncLastChecked.get(uid) || 0;
+  if (!force && Date.now() - lastCheck < USER_SYNC_COOLDOWN_MS) return;
+  const existingFlight = inFlightUserSync.get(uid);
+  if (existingFlight) return existingFlight;
+
+  const run = (async () => {
+    await syncLedgerFromMercadoPago(force);
+    const afterGlobal = getEffectiveSubscription(uid, email);
+    if (afterGlobal.planId === 'free' && email) {
+      const token = getAccessToken();
+      const [userPayRes, userSubRes] = await Promise.allSettled([
+        fetch(
+          `${MP_API_BASE}/v1/payments/search?payer.email=${encodeURIComponent(email)}&status=approved&sort=date_approved&criteria=desc&limit=20`,
+          {
+            headers: { Authorization: `Bearer ${token}` },
+            signal: AbortSignal.timeout(MP_FETCH_TIMEOUT_MS),
+          },
+        ),
+        fetch(
+          `${MP_API_BASE}/preapproval/search?payer_email=${encodeURIComponent(email)}&status=authorized&limit=20`,
+          {
+            headers: { Authorization: `Bearer ${token}` },
+            signal: AbortSignal.timeout(MP_FETCH_TIMEOUT_MS),
+          },
+        ),
+      ]);
+
+      if (userPayRes.status === 'fulfilled' && userPayRes.value.ok) {
+        const payload = (await userPayRes.value.json().catch(() => ({}))) as {
+          results?: Record<string, unknown>[];
+        };
+        for (const item of payload.results || []) {
+          await applyApprovedPaymentData(item, uid).catch(() => false);
+        }
+      }
+
+      if (userSubRes.status === 'fulfilled' && userSubRes.value.ok) {
+        const payload = (await userSubRes.value.json().catch(() => ({}))) as {
+          results?: Record<string, unknown>[];
+        };
+        for (const item of payload.results || []) {
+          await applyAuthorizedPreapprovalData(item, uid).catch(() => false);
+        }
+      }
+    }
+    userSyncLastChecked.set(uid, Date.now());
+  })().finally(() => {
+    inFlightUserSync.delete(uid);
+  });
+
+  inFlightUserSync.set(uid, run);
+  return run;
+}
+
 export async function cancelMercadoPagoSubscription(uid: string): Promise<void> {
   const sub = getEffectiveSubscription(uid);
   if (sub.preapprovalId && isMercadoPagoConfigured()) {
