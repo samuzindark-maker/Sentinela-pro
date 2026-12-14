@@ -1,18 +1,24 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   Award,
+  BookMarked,
   Brain,
   Calendar,
   Check,
   CheckCircle2,
+  Copy,
   Flame,
   Loader2,
   Lock,
+  Play,
+  Search,
   Send,
+  Shield,
   Sparkles,
   Target,
   Trophy,
 } from 'lucide-react';
+import { EDITAL_TOPICS } from '../data/editalVerticalizado';
 import {
   generateSmartStudyPlanAi,
   generateTopicSummaryAi,
@@ -39,6 +45,8 @@ import type {
 } from '../types/domain';
 import { useToast } from './ToastContext';
 
+type StudiesSubTab = 'erros' | 'edital' | 'cronograma' | 'ia' | 'ranking';
+
 interface StudiesHubViewProps {
   profile: UserProfile;
   effectivePlanId: PlanId;
@@ -50,13 +58,29 @@ interface StudiesHubViewProps {
   leaderboard: LeaderboardEntry[];
   challenges: Challenge[];
   aiUsedToday: number;
+  activeSubTab?: StudiesSubTab;
+  onSubTabChange?: (tab: StudiesSubTab) => void;
+  onPracticeSubject?: (subjectId: string) => void;
   onAiUsedUpdated: (nextCount: number) => void;
   onProfileUpdated: (updated: UserProfile) => void;
   onDataRefresh: () => void;
   onGoToPlans: () => void;
 }
 
+interface EditalProgressItem {
+  teoria?: boolean;
+  leiSeca?: boolean;
+  revisao?: boolean;
+}
+
 const LETTERS = ['A', 'B', 'C', 'D', 'E'];
+
+const QUICK_AI_PROMPTS = [
+  'Diferença entre flagrante próprio, impróprio e presumido (Art. 302 CPP)',
+  'Pegadinhas do Art. 144 da CF e atribuições da Polícia Penal',
+  'Prazos do Inquérito Policial no CPP, Lei de Drogas e Justiça Federal',
+  'Súmulas vinculantes mais cobradas em concursos policiais (SV 11 e 14)',
+];
 
 export const StudiesHubView: React.FC<StudiesHubViewProps> = ({
   profile,
@@ -69,16 +93,27 @@ export const StudiesHubView: React.FC<StudiesHubViewProps> = ({
   leaderboard,
   challenges,
   aiUsedToday,
+  activeSubTab,
+  onSubTabChange,
+  onPracticeSubject,
   onAiUsedUpdated,
   onProfileUpdated,
   onDataRefresh,
   onGoToPlans,
 }) => {
-  const [subTab, setSubTab] = useState<'erros' | 'cronograma' | 'ia' | 'ranking'>('erros');
+  const [internalSubTab, setInternalSubTab] = useState<StudiesSubTab>('erros');
+  const subTab = activeSubTab ?? internalSubTab;
+  const setSubTab = (tab: StudiesSubTab) => {
+    setInternalSubTab(tab);
+    onSubTabChange?.(tab);
+  };
+
   const { showToast } = useToast();
 
   // --- Error Notebook State ---
   const [errSubjectFilter, setErrSubjectFilter] = useState<string>('all');
+  const [errStatusFilter, setErrStatusFilter] = useState<'pending' | 'mastered' | 'all'>('pending');
+  const [errSearch, setErrSearch] = useState('');
   const [redoItem, setRedoItem] = useState<{ item: ErrorBookItem; question: Question } | null>(null);
   const [redoSelection, setRedoSelection] = useState<number | null>(null);
   const [redoResult, setRedoResult] = useState<boolean | null>(null);
@@ -87,11 +122,42 @@ export const StudiesHubView: React.FC<StudiesHubViewProps> = ({
   const questionMap = useMemo(() => new Map(questions.map((q) => [q.id, q])), [questions]);
 
   const filteredErrors = useMemo(() => {
-    return errorBook.filter((e) => errSubjectFilter === 'all' || e.subjectId === errSubjectFilter);
-  }, [errorBook, errSubjectFilter]);
+    const term = errSearch.trim().toLowerCase();
+    return errorBook.filter((e) => {
+      if (errSubjectFilter !== 'all' && e.subjectId !== errSubjectFilter) return false;
+      if (errStatusFilter === 'pending' && e.mastered) return false;
+      if (errStatusFilter === 'mastered' && !e.mastered) return false;
+      if (term) {
+        const q = questionMap.get(e.questionId);
+        const hay = `${e.subjectName} ${e.topic} ${q?.statement || ''}`.toLowerCase();
+        if (!hay.includes(term)) return false;
+      }
+      return true;
+    });
+  }, [errorBook, errSubjectFilter, errStatusFilter, errSearch, questionMap]);
+
+  const pendingErrorsList = useMemo(
+    () => errorBook.filter((e) => !e.mastered && questionMap.has(e.questionId)),
+    [errorBook, questionMap],
+  );
 
   const masteredCount = errorBook.filter((e) => e.mastered).length;
   const recoveryPct = errorBook.length > 0 ? Math.round((masteredCount / errorBook.length) * 100) : 100;
+
+  const openRedoQuestion = (errItem: ErrorBookItem) => {
+    const q = questionMap.get(errItem.questionId);
+    if (!q) return;
+    setRedoItem({ item: errItem, question: q });
+    setRedoSelection(null);
+    setRedoResult(null);
+  };
+
+  const handleNextPendingRedo = () => {
+    if (!redoItem || pendingErrorsList.length === 0) return;
+    const curIdx = pendingErrorsList.findIndex((e) => e.questionId === redoItem.item.questionId);
+    const next = pendingErrorsList[(curIdx + 1) % pendingErrorsList.length];
+    if (next) openRedoQuestion(next);
+  };
 
   const handleRedoSubmit = async () => {
     if (!redoItem || redoSelection === null) return;
@@ -115,6 +181,86 @@ export const StudiesHubView: React.FC<StudiesHubViewProps> = ({
       setSavingRedo(false);
     }
   };
+
+  // --- Edital Verticalizado State ---
+  const [editalCareer, setEditalCareer] = useState<TargetCareer>(
+    profile.targetCareer === 'Outros' ? 'PF' : profile.targetCareer,
+  );
+  const [editalSubject, setEditalSubject] = useState<string>('all');
+  const [editalSearch, setEditalSearch] = useState('');
+  const [editalProgress, setEditalProgress] = useState<Record<string, EditalProgressItem>>(() => {
+    try {
+      const raw = localStorage.getItem(`sentinela_edital_${profile.uid}`);
+      return raw ? (JSON.parse(raw) as Record<string, EditalProgressItem>) : {};
+    } catch {
+      return {};
+    }
+  });
+
+  const toggleEditalCheck = (topicId: string, field: keyof EditalProgressItem) => {
+    setEditalProgress((prev) => {
+      const current = prev[topicId] || {};
+      const next = {
+        ...prev,
+        [topicId]: { ...current, [field]: !current[field] },
+      };
+      try {
+        localStorage.setItem(`sentinela_edital_${profile.uid}`, JSON.stringify(next));
+      } catch {
+        // Ignore storage quota errors
+      }
+      return next;
+    });
+  };
+
+  const editalFilteredTopics = useMemo(() => {
+    const term = editalSearch.trim().toLowerCase();
+    return EDITAL_TOPICS.filter((t) => {
+      if (editalCareer !== 'Outros' && !t.careers.includes(editalCareer)) return false;
+      if (editalSubject !== 'all' && t.subjectId !== editalSubject) return false;
+      if (
+        term &&
+        !t.title.toLowerCase().includes(term) &&
+        !t.legalBasis.toLowerCase().includes(term) &&
+        !t.subjectName.toLowerCase().includes(term)
+      ) {
+        return false;
+      }
+      return true;
+    });
+  }, [editalCareer, editalSubject, editalSearch]);
+
+  const editalStats = useMemo(() => {
+    const totalSlots = Math.max(1, editalFilteredTopics.length * 3);
+    let checkedSlots = 0;
+    let teoriaCount = 0;
+    let leiSecaCount = 0;
+    let revisaoCount = 0;
+
+    for (const t of editalFilteredTopics) {
+      const st = editalProgress[t.id];
+      if (st?.teoria) {
+        checkedSlots += 1;
+        teoriaCount += 1;
+      }
+      if (st?.leiSeca) {
+        checkedSlots += 1;
+        leiSecaCount += 1;
+      }
+      if (st?.revisao) {
+        checkedSlots += 1;
+        revisaoCount += 1;
+      }
+    }
+
+    return {
+      totalTopics: editalFilteredTopics.length,
+      overallPct: Math.round((checkedSlots / totalSlots) * 100),
+      teoriaCount,
+      leiSecaCount,
+      revisaoCount,
+    };
+  }, [editalFilteredTopics, editalProgress]);
 
   // --- Study Schedule State ---
   const [career, setCareer] = useState<TargetCareer>(studyPlan?.targetCareer || profile.targetCareer);
@@ -252,11 +398,11 @@ export const StudiesHubView: React.FC<StudiesHubViewProps> = ({
   >([]);
   const [practiceAnswers, setPracticeAnswers] = useState<Record<number, number>>({});
   const [loadingAi, setLoadingAi] = useState(false);
+  const [badgeImgError, setBadgeImgError] = useState(false);
 
-  const handleSendChat = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!chatInput.trim()) return;
-    const msg = chatInput.trim();
+  const sendPromptMessage = async (msgText: string) => {
+    const msg = msgText.trim();
+    if (!msg || loadingAi) return;
     setChatInput('');
     setChatHistory((prev) => [...prev, { role: 'user', text: msg }]);
     setLoadingAi(true);
@@ -273,6 +419,11 @@ export const StudiesHubView: React.FC<StudiesHubViewProps> = ({
     } finally {
       setLoadingAi(false);
     }
+  };
+
+  const handleSendChat = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await sendPromptMessage(chatInput);
   };
 
   const handleGenerateSummary = async () => {
@@ -313,10 +464,24 @@ export const StudiesHubView: React.FC<StudiesHubViewProps> = ({
     }
   };
 
+  const copyToClipboard = async (text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      showToast('Conteúdo copiado para a área de transferência.', 'success');
+    } catch {
+      showToast('Não foi possível copiar automaticamente.', 'error');
+    }
+  };
+
   // --- Medals / Achievements ---
   const medals = [
     { id: 'm1', title: 'Primeira Missão', desc: 'Responda 10 questões', unlocked: profile.questionsAnswered >= 10 },
-    { id: 'm2', title: 'Mira Certeira', desc: 'Atingiu 70% de acerto (mín. 20q)', unlocked: profile.questionsAnswered >= 20 && profile.questionsCorrect / profile.questionsAnswered >= 0.7 },
+    {
+      id: 'm2',
+      title: 'Mira Certeira',
+      desc: 'Atingiu 70% de acerto (mín. 20q)',
+      unlocked: profile.questionsAnswered >= 20 && profile.questionsCorrect / profile.questionsAnswered >= 0.7,
+    },
     { id: 'm3', title: 'Prontidão Diária', desc: '3 dias consecutivos de estudo', unlocked: profile.streakDays >= 3 },
     { id: 'm4', title: 'Erro Zero', desc: 'Recupere 5 questões do caderno', unlocked: masteredCount >= 5 },
   ];
@@ -328,21 +493,24 @@ export const StudiesHubView: React.FC<StudiesHubViewProps> = ({
         <div>
           <h1 className="font-display text-2xl font-bold text-white">Central de Estudos</h1>
           <p className="text-xs text-zinc-400">
-            Caderno de erros, cronograma tático, assistente de IA e ranking semanal.
+            Caderno de erros, edital verticalizado, cronograma tático, assistente de IA e ranking.
           </p>
         </div>
 
-        <div className="flex flex-wrap gap-1.5 rounded-xl bg-[#16191D] p-1 border border-white/10">
-          {[
-            { id: 'erros', label: 'Caderno de Erros' },
-            { id: 'cronograma', label: 'Cronograma' },
-            { id: 'ia', label: 'Assistente IA' },
-            { id: 'ranking', label: 'Ranking e Medalhas' },
-          ].map((tab) => (
+        <div className="flex flex-wrap gap-1.5 rounded-xl border border-white/10 bg-[#16191D] p-1">
+          {(
+            [
+              { id: 'erros', label: 'Caderno de Erros' },
+              { id: 'edital', label: 'Edital Verticalizado' },
+              { id: 'cronograma', label: 'Cronograma' },
+              { id: 'ia', label: 'Assistente IA' },
+              { id: 'ranking', label: 'Ranking' },
+            ] as const
+          ).map((tab) => (
             <button
               key={tab.id}
               type="button"
-              onClick={() => setSubTab(tab.id as typeof subTab)}
+              onClick={() => setSubTab(tab.id)}
               className={`min-h-[38px] rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
                 subTab === tab.id ? 'bg-[#2E5339] text-white' : 'text-zinc-400 hover:text-white'
               }`}
@@ -396,21 +564,32 @@ export const StudiesHubView: React.FC<StudiesHubViewProps> = ({
 
           {redoItem && (
             <div className="rounded-2xl border border-[#D4AF37]/50 bg-[#16191D] p-6">
-              <div className="flex items-center justify-between gap-3 border-b border-white/10 pb-3">
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/10 pb-3">
                 <span className="text-xs font-semibold text-[#D4AF37]">
                   REVISÃO DE ERRO · {redoItem.question.subjectName} · {redoItem.question.topic}
                 </span>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setRedoItem(null);
-                    setRedoSelection(null);
-                    setRedoResult(null);
-                  }}
-                  className="text-xs text-zinc-400 hover:text-white"
-                >
-                  Fechar
-                </button>
+                <div className="flex items-center gap-3">
+                  {pendingErrorsList.length > 1 && (
+                    <button
+                      type="button"
+                      onClick={handleNextPendingRedo}
+                      className="text-xs font-semibold text-emerald-300 hover:underline"
+                    >
+                      Próxima pendente
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRedoItem(null);
+                      setRedoSelection(null);
+                      setRedoResult(null);
+                    }}
+                    className="text-xs text-zinc-400 hover:text-white"
+                  >
+                    Fechar
+                  </button>
+                </div>
               </div>
               <p className="mt-4 text-sm leading-relaxed text-zinc-100">{redoItem.question.statement}</p>
               <div className="mt-4 space-y-2">
@@ -443,28 +622,86 @@ export const StudiesHubView: React.FC<StudiesHubViewProps> = ({
                   Confirmar Revisão
                 </button>
               ) : (
-                <p className="mt-4 rounded-xl border border-white/10 bg-[#111316] p-4 text-xs leading-relaxed text-zinc-300">
-                  <strong className="text-white">Explicação:</strong> {redoItem.question.explanation}
-                </p>
+                <div className="mt-4 space-y-3">
+                  <p className="rounded-xl border border-white/10 bg-[#111316] p-4 text-xs leading-relaxed text-zinc-300">
+                    <strong className="text-white">Explicação:</strong> {redoItem.question.explanation}
+                  </p>
+                  {pendingErrorsList.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={handleNextPendingRedo}
+                      className="min-h-[40px] rounded-lg bg-[#2E5339] px-4 py-2 text-xs font-semibold text-white hover:bg-[#3D6B4B]"
+                    >
+                      Avançar para próxima pendente
+                    </button>
+                  )}
+                </div>
               )}
             </div>
           )}
 
           <div className="rounded-2xl border border-white/10 bg-[#16191D] p-5">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <h2 className="font-display text-base font-semibold text-white">Questões para Revisar</h2>
-              <select
-                value={errSubjectFilter}
-                onChange={(e) => setErrSubjectFilter(e.target.value)}
-                className="min-h-[38px] rounded-lg border border-white/10 bg-[#090A0B] px-3 text-xs text-white"
-              >
-                <option value="all">Todas as matérias</option>
-                {subjects.map((s) => (
-                  <option key={s.id} value={s.id}>
-                    {s.name}
-                  </option>
-                ))}
-              </select>
+            <div className="flex flex-col justify-between gap-3 border-b border-white/10 pb-4 lg:flex-row lg:items-center">
+              <div className="flex flex-wrap items-center gap-3">
+                <h2 className="font-display text-base font-semibold text-white">Questões para Revisar</h2>
+                {pendingErrorsList.length > 0 && (effectivePlanId !== 'free' || profile.role === 'admin') && (
+                  <button
+                    type="button"
+                    onClick={() => openRedoQuestion(pendingErrorsList[0])}
+                    className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg bg-[#2E5339] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#3D6B4B] whitespace-nowrap shrink-0"
+                  >
+                    <Play className="h-3 w-3 text-[#D4AF37]" />
+                    Iniciar bateria ({pendingErrorsList.length})
+                  </button>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="flex rounded-lg bg-[#090A0B] p-1">
+                  {(
+                    [
+                      { id: 'pending', label: 'Pendentes' },
+                      { id: 'mastered', label: 'Dominadas' },
+                      { id: 'all', label: 'Todas' },
+                    ] as const
+                  ).map((st) => (
+                    <button
+                      key={st.id}
+                      type="button"
+                      onClick={() => setErrStatusFilter(st.id)}
+                      className={`min-h-[32px] rounded-md px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                        errStatusFilter === st.id ? 'bg-[#2E5339] text-white' : 'text-zinc-400 hover:text-white'
+                      }`}
+                    >
+                      {st.label}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="relative">
+                  <Search className="pointer-events-none absolute left-2.5 top-2.5 h-3.5 w-3.5 text-zinc-500" />
+                  <input
+                    type="text"
+                    value={errSearch}
+                    onChange={(e) => setErrSearch(e.target.value)}
+                    placeholder="Buscar tema..."
+                    className="min-h-[36px] w-40 rounded-lg border border-white/10 bg-[#090A0B] pl-8 pr-2.5 text-xs text-white placeholder:text-zinc-500"
+                  />
+                </div>
+
+                <select
+                  value={errSubjectFilter}
+                  onChange={(e) => setErrSubjectFilter(e.target.value)}
+                  className="min-h-[36px] rounded-lg border border-white/10 bg-[#090A0B] px-3 text-xs text-white"
+                >
+                  <option value="all">Todas as matérias</option>
+                  {subjects.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
             </div>
 
             {filteredErrors.length === 0 ? (
@@ -472,7 +709,7 @@ export const StudiesHubView: React.FC<StudiesHubViewProps> = ({
                 Nenhum erro registrado neste filtro. Continue resolvendo questões!
               </p>
             ) : (
-              <div className="mt-4 divide-y divide-white/10">
+              <div className="mt-2 divide-y divide-white/10">
                 {filteredErrors.map((errItem) => {
                   const q = questionMap.get(errItem.questionId);
                   return (
@@ -492,12 +729,8 @@ export const StudiesHubView: React.FC<StudiesHubViewProps> = ({
                         <button
                           type="button"
                           disabled={effectivePlanId === 'free' && profile.role !== 'admin'}
-                          onClick={() => {
-                            setRedoItem({ item: errItem, question: q });
-                            setRedoSelection(null);
-                            setRedoResult(null);
-                          }}
-                          className="min-h-[38px] rounded-lg border border-white/15 bg-[#090A0B] px-3.5 py-1.5 text-xs font-semibold text-zinc-200 hover:border-[#D4AF37] disabled:opacity-40"
+                          onClick={() => openRedoQuestion(errItem)}
+                          className="min-h-[38px] rounded-lg border border-white/15 bg-[#090A0B] px-3.5 py-1.5 text-xs font-semibold text-zinc-200 hover:border-[#D4AF37] disabled:opacity-40 whitespace-nowrap shrink-0"
                         >
                           Refazer
                         </button>
@@ -511,7 +744,166 @@ export const StudiesHubView: React.FC<StudiesHubViewProps> = ({
         </div>
       )}
 
-      {/* TAB 2: CRONOGRAMA DE ESTUDOS */}
+      {/* TAB 2: EDITAL VERTICALIZADO (RAIO-X POLICIAL) */}
+      {subTab === 'edital' && (
+        <div className="space-y-5">
+          <div className="rounded-2xl border border-white/10 bg-[#16191D] p-6">
+            <div className="flex flex-col justify-between gap-4 border-b border-white/10 pb-5 lg:flex-row lg:items-center">
+              <div>
+                <div className="flex items-center gap-2">
+                  <BookMarked className="h-4 w-4 text-[#D4AF37]" />
+                  <h2 className="font-display text-lg font-semibold text-white">
+                    Edital Verticalizado & Legislação Chave
+                  </h2>
+                </div>
+                <p className="mt-1 text-xs text-zinc-400">
+                  Controle o avanço em Teoria, Lei Seca e Revisão para os tópicos mais cobrados na sua carreira.
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <select
+                  value={editalCareer}
+                  onChange={(e) => setEditalCareer(e.target.value as TargetCareer)}
+                  className="min-h-[40px] rounded-lg border border-white/15 bg-[#090A0B] px-3 text-xs font-semibold text-[#D4AF37]"
+                >
+                  {(['PM', 'PC', 'PF', 'PRF', 'Polícia Penal'] as const).map((c) => (
+                    <option key={c} value={c}>
+                      Carreira: {c}
+                    </option>
+                  ))}
+                </select>
+
+                <select
+                  value={editalSubject}
+                  onChange={(e) => setEditalSubject(e.target.value)}
+                  className="min-h-[40px] rounded-lg border border-white/15 bg-[#090A0B] px-3 text-xs text-white"
+                >
+                  <option value="all">Todas as disciplinas</option>
+                  {subjects.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.name}
+                    </option>
+                  ))}
+                </select>
+
+                <div className="relative">
+                  <Search className="pointer-events-none absolute left-3 top-3 h-3.5 w-3.5 text-zinc-500" />
+                  <input
+                    type="text"
+                    value={editalSearch}
+                    onChange={(e) => setEditalSearch(e.target.value)}
+                    placeholder="Artigo ou tópico..."
+                    className="min-h-[40px] w-44 rounded-lg border border-white/15 bg-[#090A0B] pl-8 pr-3 text-xs text-white placeholder:text-zinc-500"
+                  />
+                </div>
+              </div>
+            </div>
+
+            {/* Summary KPI Strip */}
+            <div className="mt-5 grid grid-cols-2 gap-4 sm:grid-cols-4">
+              <div>
+                <p className="text-xs text-zinc-400">Cobertura do edital</p>
+                <p className="mt-1 font-mono text-2xl font-bold text-[#D4AF37] tabular-nums">
+                  {editalStats.overallPct}%
+                </p>
+              </div>
+              <div>
+                <p className="text-xs text-zinc-400">Teoria estudada</p>
+                <p className="mt-1 font-mono text-xl font-bold text-white tabular-nums">
+                  {editalStats.teoriaCount}/{editalStats.totalTopics}
+                </p>
+              </div>
+              <div>
+                <p className="text-xs text-zinc-400">Lei Seca lida</p>
+                <p className="mt-1 font-mono text-xl font-bold text-emerald-400 tabular-nums">
+                  {editalStats.leiSecaCount}/{editalStats.totalTopics}
+                </p>
+              </div>
+              <div>
+                <p className="text-xs text-zinc-400">Revisões feitas</p>
+                <p className="mt-1 font-mono text-xl font-bold text-zinc-200 tabular-nums">
+                  {editalStats.revisaoCount}/{editalStats.totalTopics}
+                </p>
+              </div>
+            </div>
+
+            {/* Verticalized Topics Table/List */}
+            <div className="mt-6 divide-y divide-white/10">
+              {editalFilteredTopics.map((topic) => {
+                const st = editalProgress[topic.id] || {};
+                const subjObj = subjects.find((s) => s.id === topic.subjectId);
+                const locked = effectivePlanId === 'free' && subjObj && !subjObj.freeTierAllowed;
+
+                return (
+                  <div
+                    key={topic.id}
+                    className="flex flex-col justify-between gap-4 py-4 lg:flex-row lg:items-center"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-2 text-xs text-zinc-400">
+                        <span className="font-semibold text-[#D4AF37]">{topic.subjectName}</span>
+                        <span aria-hidden="true">·</span>
+                        <span>{topic.legalBasis}</span>
+                        <span aria-hidden="true">·</span>
+                        <span
+                          className={
+                            topic.incidence === 'Alta incidência'
+                              ? 'font-medium text-emerald-400'
+                              : 'text-zinc-400'
+                          }
+                        >
+                          {topic.incidence}
+                        </span>
+                      </div>
+                      <p className="mt-1 text-sm font-semibold text-white">{topic.title}</p>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      {(
+                        [
+                          { field: 'teoria', label: 'Teoria' },
+                          { field: 'leiSeca', label: 'Lei Seca' },
+                          { field: 'revisao', label: 'Revisão' },
+                        ] as const
+                      ).map((chk) => {
+                        const active = Boolean(st[chk.field]);
+                        return (
+                          <button
+                            key={chk.field}
+                            type="button"
+                            onClick={() => toggleEditalCheck(topic.id, chk.field)}
+                            className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border px-3 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                              active
+                                ? 'border-[#3D6B4B] bg-[#1B3022] text-emerald-200'
+                                : 'border-white/10 bg-[#090A0B] text-zinc-400 hover:text-white'
+                            }`}
+                          >
+                            <Check className={`h-3.5 w-3.5 ${active ? 'text-[#D4AF37]' : 'opacity-30'}`} />
+                            {chk.label}
+                          </button>
+                        );
+                      })}
+
+                      {onPracticeSubject && (
+                        <button
+                          type="button"
+                          onClick={() => (locked ? onGoToPlans() : onPracticeSubject(topic.subjectId))}
+                          className="min-h-[36px] rounded-lg border border-white/15 bg-[#111316] px-3 py-1 text-xs font-semibold text-zinc-200 hover:border-[#D4AF37]/50 whitespace-nowrap shrink-0"
+                        >
+                          {locked ? 'PRO' : 'Praticar'}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* TAB 3: CRONOGRAMA DE ESTUDOS */}
       {subTab === 'cronograma' && (
         <div className="space-y-6">
           <div className="rounded-2xl border border-white/10 bg-[#16191D] p-6">
@@ -526,7 +918,7 @@ export const StudiesHubView: React.FC<StudiesHubViewProps> = ({
                 type="button"
                 disabled={generatingAiPlan}
                 onClick={() => void handleGenerateAiPlan()}
-                className="inline-flex min-h-[42px] items-center gap-2 rounded-lg bg-[#D4AF37] px-4 py-2 text-xs font-bold text-[#090A0B] hover:bg-[#E5C76B] disabled:opacity-60"
+                className="inline-flex min-h-[42px] items-center gap-2 rounded-lg bg-[#D4AF37] px-4 py-2 text-xs font-bold text-[#090A0B] hover:bg-[#E5C76B] disabled:opacity-60 whitespace-nowrap shrink-0"
               >
                 {generatingAiPlan ? <Loader2 className="h-4 w-4 animate-spin" /> : <Sparkles className="h-4 w-4" />}
                 Gerar Plano Inteligente (Premium)
@@ -652,7 +1044,7 @@ export const StudiesHubView: React.FC<StudiesHubViewProps> = ({
         </div>
       )}
 
-      {/* TAB 3: ASSISTENTE DE ESTUDOS IA (GEMINI) */}
+      {/* TAB 4: ASSISTENTE DE ESTUDOS IA (GEMINI) */}
       {subTab === 'ia' && (
         <div className="space-y-5">
           <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-white/10 bg-[#16191D] p-5">
@@ -673,7 +1065,7 @@ export const StudiesHubView: React.FC<StudiesHubViewProps> = ({
                   key={m.id}
                   type="button"
                   onClick={() => setAiMode(m.id as typeof aiMode)}
-                  className={`min-h-[36px] rounded-md px-3 py-1 text-xs font-semibold ${
+                  className={`min-h-[36px] rounded-md px-3 py-1 text-xs font-semibold whitespace-nowrap shrink-0 ${
                     aiMode === m.id ? 'bg-[#2E5339] text-white' : 'text-zinc-400 hover:text-white'
                   }`}
                 >
@@ -687,9 +1079,24 @@ export const StudiesHubView: React.FC<StudiesHubViewProps> = ({
             <div className="rounded-2xl border border-white/10 bg-[#16191D] p-5">
               <div className="max-h-[380px] space-y-3 overflow-y-auto pr-1">
                 {chatHistory.length === 0 && (
-                  <p className="py-8 text-center text-sm text-zinc-400">
-                    Pergunte sobre qualquer tema jurídico, dúvida de questão, pegadinha de banca ou estratégia de prova.
-                  </p>
+                  <div className="py-6 text-center">
+                    <p className="text-sm text-zinc-300">
+                      Pergunte sobre qualquer tema jurídico, dúvida de questão, pegadinha de banca ou estratégia de prova.
+                    </p>
+                    <div className="mt-4 flex flex-wrap justify-center gap-2">
+                      {QUICK_AI_PROMPTS.map((prompt) => (
+                        <button
+                          key={prompt}
+                          type="button"
+                          disabled={loadingAi}
+                          onClick={() => void sendPromptMessage(prompt)}
+                          className="min-h-[36px] rounded-lg border border-white/10 bg-[#111316] px-3 py-1.5 text-left text-xs text-zinc-300 transition-colors hover:border-[#D4AF37]/50 hover:text-white"
+                        >
+                          {prompt}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
                 )}
                 {chatHistory.map((item, idx) => (
                   <div
@@ -700,9 +1107,21 @@ export const StudiesHubView: React.FC<StudiesHubViewProps> = ({
                         : 'mr-8 border border-white/10 bg-[#111316] text-zinc-200'
                     }`}
                   >
-                    <p className="mb-1 text-[11px] font-semibold uppercase tracking-wider text-[#D4AF37]">
-                      {item.role === 'user' ? 'Você' : 'Tutor Sentinela'}
-                    </p>
+                    <div className="mb-1 flex items-center justify-between gap-2">
+                      <p className="text-[11px] font-semibold uppercase tracking-wider text-[#D4AF37]">
+                        {item.role === 'user' ? 'Você' : 'Tutor Sentinela'}
+                      </p>
+                      {item.role === 'ai' && (
+                        <button
+                          type="button"
+                          onClick={() => void copyToClipboard(item.text)}
+                          className="inline-flex items-center gap-1 text-[11px] text-zinc-400 hover:text-white"
+                        >
+                          <Copy className="h-3 w-3" />
+                          Copiar
+                        </button>
+                      )}
+                    </div>
                     {item.text}
                   </div>
                 ))}
@@ -718,7 +1137,7 @@ export const StudiesHubView: React.FC<StudiesHubViewProps> = ({
                 <button
                   type="submit"
                   disabled={loadingAi}
-                  className="inline-flex min-h-[44px] items-center gap-2 rounded-lg bg-[#2E5339] px-4 py-2 text-xs font-semibold text-white hover:bg-[#3D6B4B] disabled:opacity-60"
+                  className="inline-flex min-h-[44px] items-center gap-2 rounded-lg bg-[#2E5339] px-4 py-2 text-xs font-semibold text-white hover:bg-[#3D6B4B] disabled:opacity-60 whitespace-nowrap shrink-0"
                 >
                   {loadingAi ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
                   Enviar
@@ -728,7 +1147,7 @@ export const StudiesHubView: React.FC<StudiesHubViewProps> = ({
           )}
 
           {aiMode === 'resumo' && (
-            <div className="rounded-2xl border border-white/10 bg-[#16191D] p-5 space-y-4">
+            <div className="space-y-4 rounded-2xl border border-white/10 bg-[#16191D] p-5">
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <select
                   value={summarySubject}
@@ -759,15 +1178,27 @@ export const StudiesHubView: React.FC<StudiesHubViewProps> = ({
                 Gerar Resumo Tático
               </button>
               {summaryOutput && (
-                <div className="rounded-xl border border-white/10 bg-[#111316] p-5 whitespace-pre-wrap text-sm leading-relaxed text-zinc-200">
-                  {summaryOutput}
+                <div className="rounded-xl border border-white/10 bg-[#111316] p-5">
+                  <div className="mb-2 flex justify-end">
+                    <button
+                      type="button"
+                      onClick={() => void copyToClipboard(summaryOutput)}
+                      className="inline-flex items-center gap-1.5 text-xs text-zinc-400 hover:text-white"
+                    >
+                      <Copy className="h-3.5 w-3.5" />
+                      Copiar resumo
+                    </button>
+                  </div>
+                  <div className="whitespace-pre-wrap text-sm leading-relaxed text-zinc-200">
+                    {summaryOutput}
+                  </div>
                 </div>
               )}
             </div>
           )}
 
           {aiMode === 'treino' && (
-            <div className="rounded-2xl border border-white/10 bg-[#16191D] p-5 space-y-4">
+            <div className="space-y-4 rounded-2xl border border-white/10 bg-[#16191D] p-5">
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                 <select
                   value={practiceSubject}
@@ -845,7 +1276,7 @@ export const StudiesHubView: React.FC<StudiesHubViewProps> = ({
         </div>
       )}
 
-      {/* TAB 4: RANKING E CONQUISTAS */}
+      {/* TAB 5: RANKING E CONQUISTAS */}
       {subTab === 'ranking' && (
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
           <div className="space-y-6 lg:col-span-7">
@@ -881,7 +1312,7 @@ export const StudiesHubView: React.FC<StudiesHubViewProps> = ({
                           <p className="text-sm font-semibold text-white">
                             {entry.displayName} {entry.uid === profile.uid ? '(Você)' : ''}
                           </p>
-                          <p className="text-xs text-zinc-400">
+                          <p className="text-xs text-zinc-400 tabular-nums">
                             {entry.targetCareer} · Nível {entry.level} ({getRankTitle(entry.level)}) · {entry.accuracyRate}%
                           </p>
                         </div>
@@ -935,12 +1366,19 @@ export const StudiesHubView: React.FC<StudiesHubViewProps> = ({
 
           <div className="space-y-6 lg:col-span-5">
             <div className="rounded-2xl border border-white/10 bg-[#16191D] p-6 text-center">
-              <img
-                src="/src/assets/images/badge_elite_insignia_1797118186060.jpg"
-                alt="Insígnia de Mérito Sentinela Pro"
-                referrerPolicy="no-referrer"
-                className="mx-auto h-24 w-24 rounded-2xl border border-[#D4AF37]/40 object-cover"
-              />
+              {!badgeImgError ? (
+                <img
+                  src="/src/assets/images/badge_elite_insignia_1797118186060.jpg"
+                  alt="Insígnia de Mérito Sentinela Pro"
+                  referrerPolicy="no-referrer"
+                  onError={() => setBadgeImgError(true)}
+                  className="mx-auto h-24 w-24 rounded-2xl border border-[#D4AF37]/40 object-cover"
+                />
+              ) : (
+                <div className="mx-auto flex h-24 w-24 items-center justify-center rounded-2xl border border-[#D4AF37]/40 bg-[#1B3022]">
+                  <Shield className="h-10 w-10 text-[#D4AF37]" />
+                </div>
+              )}
               <p className="mt-4 font-mono text-xs text-[#D4AF37]">PATENTE ATUAL</p>
               <h3 className="mt-1 font-display text-xl font-bold text-white">
                 {getRankTitle(profile.level || 1)}

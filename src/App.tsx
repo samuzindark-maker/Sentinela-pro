@@ -99,6 +99,8 @@ const SentinelaWorkspace: React.FC = () => {
   const [activeTab, setActiveTab] = useState<AppTab>('inicio');
   const [showAdmin, setShowAdmin] = useState(false);
   const [questionSubjectFilter, setQuestionSubjectFilter] = useState<string>('all');
+  const [questionStatusFilter, setQuestionStatusFilter] = useState<'all' | 'unanswered' | 'wrong' | 'correct'>('all');
+  const [studiesSubTab, setStudiesSubTab] = useState<'erros' | 'edital' | 'cronograma' | 'ia' | 'ranking'>('erros');
 
   const [loadingWorkspace, setLoadingWorkspace] = useState(false);
   const [workspaceError, setWorkspaceError] = useState<string | null>(null);
@@ -346,10 +348,20 @@ const SentinelaWorkspace: React.FC = () => {
     }
   }, [firebaseUser, refreshPublicPlans, refreshStudyData, refreshSubscription]);
 
-  const handleContinueStudying = (subjectId?: string) => {
+  const handleContinueStudying = (
+    subjectId?: string,
+    statusFilter: 'all' | 'unanswered' | 'wrong' | 'correct' = 'all',
+  ) => {
     setQuestionSubjectFilter(subjectId || 'all');
+    setQuestionStatusFilter(statusFilter);
     setShowAdmin(false);
     setActiveTab('questoes');
+  };
+
+  const handleOpenStudiesTab = (tab: 'erros' | 'edital' | 'cronograma' | 'ia' | 'ranking') => {
+    setStudiesSubTab(tab);
+    setShowAdmin(false);
+    setActiveTab('estudos');
   };
 
   // Auth loading splash
@@ -562,10 +574,13 @@ const SentinelaWorkspace: React.FC = () => {
                 planConfig={activePlanConfig}
                 subjects={subjects}
                 attempts={attempts}
+                errorBook={errorBook}
                 simulados={simulados}
                 announcements={announcements}
                 onContinueStudying={handleContinueStudying}
                 onGoToSimulados={() => setActiveTab('simulados')}
+                onGoToErrorBook={() => handleOpenStudiesTab('erros')}
+                onGoToEdital={() => handleOpenStudiesTab('edital')}
                 onGoToPlans={() => setActiveTab('perfil')}
               />
             )}
@@ -577,12 +592,16 @@ const SentinelaWorkspace: React.FC = () => {
                 planConfig={activePlanConfig}
                 subjects={subjects}
                 questions={questions}
+                attempts={attempts}
+                errorBook={errorBook}
                 favoriteIds={favoriteIds}
                 initialSubjectFilter={questionSubjectFilter}
+                initialStatusFilter={questionStatusFilter}
                 onProfileUpdated={setProfile}
                 onFavoritesChanged={setFavoriteIds}
                 onAttemptRecorded={() => void refreshStudyData(profile.uid)}
                 onAiUsedUpdated={setAiUsedToday}
+                onGoToErrorBook={() => handleOpenStudiesTab('erros')}
                 onGoToPlans={() => setActiveTab('perfil')}
               />
             )}
@@ -613,6 +632,9 @@ const SentinelaWorkspace: React.FC = () => {
                 leaderboard={leaderboard}
                 challenges={challenges}
                 aiUsedToday={aiUsedToday}
+                activeSubTab={studiesSubTab}
+                onSubTabChange={setStudiesSubTab}
+                onPracticeSubject={(subjectId) => handleContinueStudying(subjectId, 'all')}
                 onAiUsedUpdated={setAiUsedToday}
                 onProfileUpdated={setProfile}
                 onDataRefresh={() => void refreshStudyData(profile.uid)}
